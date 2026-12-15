@@ -1,6 +1,6 @@
 // أول ما التطبيق يفتح بنجيب الجديد من النت، ولو مفيش نت بنفتح آخر نسخة محفوظة.
 const CACHE = "yala-v1";
-const SHELL = ["./", "index.html", "style.css", "app.js", "manifest.json", "icon-192.png", "icon-512.png"];
+const SHELL = ["./", "index.html", "style.css", "app.js", "manifest.json", "launchericon-192x192.png", "launchericon-512x512.png"];
 
 self.addEventListener("install", e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)));
