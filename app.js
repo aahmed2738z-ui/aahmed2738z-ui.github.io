@@ -14,11 +14,14 @@ const db = getFirestore(app), auth = getAuth(app);
 const ADMIN = "ahmed@gmail.com";
 
 const data = { teams: [], players: [], matches: [], settings: [], news: [] };
-let admin = false, offset = 0, editId = null, past = false, leagueTab = 0, roundFilter = "all";
+let admin = false, offset = 0, editId = null, leagueTab = 0, teamTab = 0, roundFilter = "all";
+let matchTab = "details", scorerSubTab = "scorers", clubFixturesFilter = "upcoming";
 let playerMode = "add", playerSearch = "", editPlayerId = "";
 let teamMode = "add", teamSearch = "", editTeamId = "";
+let eventFormOpen = false;
 
-// مسودة اختيار الفرق لكل نظام قبل التوليد
+const TEAM_TABS = ["المباريات", "الترتيب", "اللاعبون", "المعلومات", "الإحصائيات"];
+
 const draft = {
   g4: { A: ["", "", "", ""], B: ["", "", "", ""], C: ["", "", "", ""], D: ["", "", "", ""] },
   g8: Object.fromEntries([..."ABCDEFGH"].map(g => [g, ["", "", "", ""]])),
@@ -27,7 +30,6 @@ const draft = {
   ko: { round: "ربع النهائي", pairs: [["", ""], ["", ""], ["", ""], ["", ""]] }
 };
 
-// مسودة تنظيم الجولات (زي يلا شوت)
 const roundDraft = {
   roundNum: "1",
   date: new Date().toLocaleDateString("en-CA"),
@@ -65,13 +67,66 @@ const sorted = list => [...list].sort((a, b) =>
   String(a.time || "").localeCompare(String(b.time || ""))
 );
 
+function formatHMS(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const h = String(Math.floor(s / 3600)).padStart(2, "0");
+  const m = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+  const r = String(s % 60).padStart(2, "0");
+  return `${h}:${m}:${r}`;
+}
+
+function getMatchClockLabel(m) {
+  if (m.isLive) {
+    const base = +m.liveBaseSec || 0;
+    const startedAt = +m.liveStartedAt || Date.now();
+    const elapsed = base + Math.floor((Date.now() - startedAt) / 1000);
+    return `وقت المباراة: ${formatHMS(elapsed)}`;
+  }
+  if (played(m)) return "انتهت المباراة";
+  if (m.date && m.time) {
+    const target = new Date(`${m.date}T${m.time}`).getTime();
+    if (!Number.isNaN(target)) {
+      const diffSec = Math.floor((target - Date.now()) / 1000);
+      if (diffSec > 0) return `تبدأ خلال: ${formatHMS(diffSec)}`;
+      return "جاهزة للبدء";
+    }
+  }
+  return m.time ? `الساعة ${m.time}` : "لم يحدد الموعد";
+}
+
+function getFanPreds(matchId) {
+  try {
+    const all = JSON.parse(localStorage.getItem("fan_match_preds_v1") || "{}");
+    return all[matchId] || { homeWins: 0, drawWins: 0, awayWins: 0, lastPred: null };
+  } catch {
+    return { homeWins: 0, drawWins: 0, awayWins: 0, lastPred: null };
+  }
+}
+
+function saveFanPred(matchId, winner, s1, s2) {
+  const all = JSON.parse(localStorage.getItem("fan_match_preds_v1") || "{}");
+  const cur = all[matchId] || { homeWins: 0, drawWins: 0, awayWins: 0, lastPred: null };
+  if (winner === "home") cur.homeWins++;
+  else if (winner === "draw") cur.drawWins++;
+  else if (winner === "away") cur.awayWins++;
+  cur.lastPred = { winner, s1: +s1 || 0, s2: +s2 || 0 };
+  all[matchId] = cur;
+  localStorage.setItem("fan_match_preds_v1", JSON.stringify(all));
+}
+
 function stats(pid) {
+  const pObj = player(pid) || {};
   const ev = data.matches.flatMap(m => m.events || []);
-  const goals = ev.filter(e => isGoalEvent(e) && e.playerId === pid).length;
-  const assists = ev.filter(e => isGoalEvent(e) && e.assistId === pid).length;
-  const yellows = ev.filter(e => e.type === "yellow" && e.playerId === pid).length;
-  const reds = ev.filter(e => e.type === "red" && e.playerId === pid).length;
-  return { goals, assists, yellows, reds, contrib: goals + assists, points: goals * 3 + assists };
+  const goals = ev.filter(e => isGoalEvent(e) && e.playerId === pid).length + (+pObj.bonusGoals || 0);
+  const assists = ev.filter(e => isGoalEvent(e) && e.assistId === pid).length + (+pObj.bonusAssists || 0);
+  const yellows = ev.filter(e => e.type === "yellow" && e.playerId === pid).length + (+pObj.bonusYellows || 0);
+  const reds = ev.filter(e => e.type === "red" && e.playerId === pid).length + (+pObj.bonusReds || 0);
+  const appearances = data.matches.filter(m =>
+    (m.events || []).some(e => e.playerId === pid || e.assistId === pid) ||
+    data.teams.find(t => t.id === pObj.teamId) && played(m) && [m.team1Id, m.team2Id].includes(pObj.teamId)
+  ).length + (+pObj.bonusApps || 0);
+  const motm = +pObj.motm || 0;
+  return { goals, assists, yellows, reds, appearances, motm, contrib: goals + assists, points: goals * 3 + assists };
 }
 
 const table = group => calc(data.matches.filter(m => m.group === group));
@@ -89,17 +144,31 @@ function calc(matches) {
   return Object.values(rows).sort((a, b) => b.pts - a.pts || (b.gf - b.ga) - (a.gf - a.ga) || b.gf - a.gf);
 }
 
-const matchCard = m => `<a class="card match" href="#m/${m.id}">
-  <small>${esc(label(m.group))}${m.round ? " | " + esc(roundText(m.round)) : ""} | ${dateOf(m)} ${esc(m.time || "")}</small>
-  <div>${img(team(m.team1Id).logo)}<br>${esc(team(m.team1Id).name)}</div>
-  <div class="score">${played(m) ? `${esc(m.score1)} - ${esc(m.score2)}` : "ضد"}</div>
-  <div>${img(team(m.team2Id).logo)}<br>${esc(team(m.team2Id).name)}</div>${m.pen1 ? `<small>ركلات الترجيح ${esc(m.pen1)} - ${esc(m.pen2)}</small>` : ""}</a>`;
+// النقر على اسم الفرقة يفتح بروفايل الفرقة مباشرة دون فتح بطاقة المباراة
+const matchCard = m => `<div class="card match" data-open-match="${m.id}">
+  <small>${esc(leagueTitle())} | ${esc(label(m.group))}${m.round ? " | " + esc(roundText(m.round)) : ""} | ${dateOf(m)} ${esc(m.time || "")}</small>
+  <button type="button" class="team-trigger" data-open-team="${m.team1Id}">${img(team(m.team1Id).logo)}<span>${esc(team(m.team1Id).name)}</span></button>
+  <div class="score">${played(m) ? `${esc(m.score1)} - ${esc(m.score2)}` : (esc(m.time) || "ضد")}</div>
+  <button type="button" class="team-trigger" data-open-team="${m.team2Id}">${img(team(m.team2Id).logo)}<span>${esc(team(m.team2Id).name)}</span></button>
+  <small class="clock-pill" data-clock-match="${m.id}">${esc(getMatchClockLabel(m))}</small>
+  ${m.pen1 ? `<small>ركلات الترجيح ${esc(m.pen1)} - ${esc(m.pen2)}</small>` : ""}
+</div>`;
 
 const list = a => sorted(a).map(matchCard).join("") || `<p class="card center">مفيش ماتشات</p>`;
 
-const playerRow = p => { const s = stats(p.id); return `<a class="card row" href="#p/${p.id}">
-  <span>${img(p.photo)} ${esc(p.name)} (${esc(team(p.teamId).name)})</span>
-  <span>⚽ ${s.goals} 🅰️ ${s.assists}${s.yellows ? ` 🟨 ${s.yellows}` : ""}${s.reds ? ` 🟥 ${s.reds}` : ""}</span></a>`; };
+const playerRow = p => {
+  const s = stats(p.id);
+  return `<div class="mini-card row player-clickable">
+    <a class="player-link" href="#p/${p.id}" style="display:flex;align-items:center;gap:8px;flex:1">
+      ${img(p.thumbPhoto || p.photo, "player-mini")}
+      <div>
+        <b>${esc(p.name)}</b>
+        ${p.position ? `<div class="help">${esc(p.position)}</div>` : ""}
+      </div>
+    </a>
+    <a class="player-stats-link" href="#p/${p.id}">أهداف ${s.goals} • صناعة ${s.assists}</a>
+  </div>`;
+};
 
 function currentDate() { const d = new Date(); d.setDate(d.getDate() + offset); return day(d); }
 
@@ -113,51 +182,31 @@ function setDateByString(dateStr) {
   render();
 }
 
-// عرض أحداث الماتش في نص الشاشة بالطول
 function renderMatchTimeline(m) {
   const events = m.events || [];
   if (!events.length) return `<p class="card center help">لسه مفيش أحداث مسجلة في الماتش</p>`;
 
-  const pName = pid => esc(player(pid)?.name || "لاعب");
+  const pName = pid => `<a href="#p/${pid}" style="text-decoration:underline">${esc(player(pid)?.name || "لاعب")}</a>`;
 
   return `<div class="timeline">${events.map((e, i) => {
     const type = e.type || "goal";
     const sideClass = e.teamId === m.team1Id ? "left" : e.teamId === m.team2Id ? "right" : "center-ev";
     const minBadge = e.minute ? `<span class="ev-min">د ${esc(e.minute)}'</span>` : "";
     const delBtn = admin ? `<button type="button" class="ev-del" data-ungoal="${i}" data-id="${m.id}" title="مسح الحدث">✕</button>` : "";
-
-    if (type === "yellow") {
-      return `<div class="ev-wrap ${sideClass}">
-        <div class="ev-box ev-yellow">
-          <span class="ev-icon">🟨</span>
-          <div class="ev-info">
-            <span class="ev-name">${pName(e.playerId)} ${minBadge}</span>
-            <span class="ev-sub">كارت أصفر • ${esc(team(e.teamId).name)}</span>
-          </div>
-          ${delBtn}
-        </div>
-      </div>`;
-    }
-
-    if (type === "red") {
-      return `<div class="ev-wrap ${sideClass}">
-        <div class="ev-box ev-red">
-          <span class="ev-icon">🟥</span>
-          <div class="ev-info">
-            <span class="ev-name">${pName(e.playerId)} ${minBadge}</span>
-            <span class="ev-sub">كارت أحمر (طرد) • ${esc(team(e.teamId).name)}</span>
-          </div>
-          ${delBtn}
-        </div>
-      </div>`;
-    }
+    const iconText = type === "yellow" ? "بطاقة" : type === "red" ? "طرد" : "هدف";
+    const subText = type === "yellow"
+      ? `كارت أصفر • <a href="#t/${e.teamId}">${esc(team(e.teamId).name)}</a>`
+      : type === "red"
+        ? `كارت أحمر • <a href="#t/${e.teamId}">${esc(team(e.teamId).name)}</a>`
+        : (e.assistId ? `صناعة: ${pName(e.assistId)}` : `هدف • <a href="#t/${e.teamId}">${esc(team(e.teamId).name)}</a>`);
+    const boxCls = type === "yellow" ? "ev-yellow" : type === "red" ? "ev-red" : "ev-goal";
 
     return `<div class="ev-wrap ${sideClass}">
-      <div class="ev-box ev-goal">
-        <span class="ev-icon">⚽</span>
+      <div class="ev-box ${boxCls}">
+        <span class="ev-icon">${iconText}</span>
         <div class="ev-info">
           <span class="ev-name">${pName(e.playerId)} ${minBadge}</span>
-          <span class="ev-sub">${e.assistId ? `صناعة: ${pName(e.assistId)}` : `هدف • ${esc(team(e.teamId).name)}`}</span>
+          <span class="ev-sub">${subText}</span>
         </div>
         ${delBtn}
       </div>
@@ -165,7 +214,216 @@ function renderMatchTimeline(m) {
   }).join("")}</div>`;
 }
 
-// استيراد فرق ولعيبة من ملف JSON مرفوع من الجهاز
+function renderMatchSubTabs(m) {
+  const t1 = team(m.team1Id), t2 = team(m.team2Id);
+  const tabsHtml = `<div class="tabs">
+    <button type="button" data-mtab="details" class="${matchTab === "details" ? "on" : ""}">التفاصيل</button>
+    <button type="button" data-mtab="scorers" class="${matchTab === "scorers" ? "on" : ""}">الهدافون</button>
+    <button type="button" data-mtab="fans" class="${matchTab === "fans" ? "on" : ""}">ركن الجماهير</button>
+  </div>`;
+
+  if (matchTab === "details") {
+    return `${tabsHtml}
+      <div class="mini-card"><p>البطولة: <b>${esc(leagueTitle())}</b></p></div>
+      <div class="mini-card"><p>الموعد: ${dateOf(m)} ${m.time ? "• الساعة " + esc(m.time) : ""}</p></div>
+      <div class="mini-card"><p>الحكم: ${esc(m.referee) || "لم يحدد"}</p></div>
+      ${m.notes ? `<div class="mini-card"><p class="help">${esc(m.notes)}</p></div>` : ""}
+      <h3>أحداث الماتش</h3>
+      ${renderMatchTimeline(m)}`;
+  }
+
+  if (matchTab === "scorers") {
+    const matchPlayers = data.players.filter(p => [m.team1Id, m.team2Id].includes(p.teamId));
+    const listPool = matchPlayers.length ? matchPlayers : data.players;
+    const ranked = listPool
+      .map(p => ({ p, ...stats(p.id) }))
+      .filter(x => scorerSubTab === "scorers" ? x.goals > 0 : x.assists > 0)
+      .sort((a, b) => scorerSubTab === "scorers" ? (b.goals - a.goals) : (b.assists - a.assists));
+
+    return `${tabsHtml}
+      <div class="dual-btns">
+        <button type="button" data-ssub="scorers" class="${scorerSubTab === "scorers" ? "on" : ""}">الهدافون</button>
+        <button type="button" data-ssub="assists" class="${scorerSubTab === "assists" ? "on" : ""}">الصناع</button>
+      </div>
+      <div class="card shaded-list">
+        ${ranked.length ? ranked.map((r, i) => `<div class="row shaded-row">
+          <a href="#p/${r.p.id}" style="display:flex;align-items:center;gap:8px">
+            <b>${i + 1}.</b>
+            ${img(r.p.thumbPhoto || r.p.photo, "player-mini")}
+            <div>
+              <b>${esc(r.p.name)}</b>
+              <div class="help">${esc(team(r.p.teamId).name)}</div>
+            </div>
+          </a>
+          <b>${scorerSubTab === "scorers" ? `أهداف: ${r.goals}` : `صناعة: ${r.assists}`}</b>
+        </div>`).join("") : `<p class="center help">لا توجد أرقام مسجلة في هذا القسم بعد</p>`}
+      </div>`;
+  }
+
+  const fp = getFanPreds(m.id);
+  return `${tabsHtml}
+    <form id="fanPredForm" data-mid="${m.id}" class="card">
+      <h3>ركن الجماهير — توقع الفائز والنتيجة</h3>
+      <p class="help">توقع مين اللي هيفوز والنتيجة هتكون كام كام؟</p>
+      <label>توقع الفائز
+        <select name="winner" required>
+          <option value="home">فوز ${esc(t1.name)} (${fp.homeWins} صوت)</option>
+          <option value="draw">تعادل (${fp.drawWins} صوت)</option>
+          <option value="away">فوز ${esc(t2.name)} (${fp.awayWins} صوت)</option>
+        </select>
+      </label>
+      <div class="row">
+        <label style="flex:1">أهداف ${esc(t1.name)}
+          <input name="pred1" type="number" min="0" value="${fp.lastPred?.s1 ?? 0}" required>
+        </label>
+        <label style="flex:1">أهداف ${esc(t2.name)}
+          <input name="pred2" type="number" min="0" value="${fp.lastPred?.s2 ?? 0}" required>
+        </label>
+      </div>
+      <button>إرسال التوقع</button>
+      ${fp.lastPred ? `<p class="help" style="color:var(--main);font-weight:700">آخر توقع مسجل: ${esc(t1.name)} ${fp.lastPred.s1} - ${fp.lastPred.s2} ${esc(t2.name)}</p>` : ""}
+    </form>`;
+}
+
+// عرض ترتيب الدوري كاملاً مع تمييز الفرقة المفتوحة بلون واضح
+function renderFullStandings(highlightTeamId = "") {
+  const groupsHtml = groupNames().map(g => {
+    const rows = table(g);
+    const hasHighlight = highlightTeamId && rows.some(r => r.id === highlightTeamId);
+    return `<div class="card scroll ${hasHighlight ? "active-club-card" : ""}">
+      <h3>${label(g)}</h3>
+      <table>
+        <tr><th>#</th><th>الفريق</th><th>لعب</th><th>ف</th><th>ت</th><th>خ</th><th>+/-</th><th>ن</th></tr>
+        ${rows.map((r, i) => {
+          const isMe = highlightTeamId && r.id === highlightTeamId;
+          return `<tr class="${isMe ? "active-club" : ""}">
+            <td>${i + 1}</td>
+            <td><a href="#t/${r.id}">${img(team(r.id).logo)} <b>${esc(team(r.id).name)}</b></a></td>
+            <td>${r.p}</td><td>${r.w}</td><td>${r.d}</td><td>${r.l}</td>
+            <td dir="ltr">${r.gf - r.ga}</td>
+            <td><b>${r.pts}</b></td>
+          </tr>`;
+        }).join("")}
+      </table>
+      ${format() === "ucl" ? '<p class="help">أول 8 يتأهلوا مباشرة، ومن 9 لـ24 يلعبوا ملحق.</p>' : ""}
+    </div>`;
+  }).join("");
+
+  const koHtml = format() === "league" ? "" : KO.map(k => {
+    const ms = data.matches.filter(m => m.group === k);
+    return ms.length ? `<h3>${k}</h3>${list(ms)}` : "";
+  }).join("");
+
+  return groupsHtml + koHtml;
+}
+
+// تبويبات بروفايل النادي: المباريات -> الترتيب -> اللاعبون -> المعلومات -> الإحصائيات
+function renderTeamProfileTab(id, t, ms, r) {
+  if (teamTab === 0) {
+    const upcoming = ms.filter(m => !played(m));
+    const finished = ms.filter(m => played(m));
+    const activeList = clubFixturesFilter === "upcoming" ? upcoming : finished;
+    return `
+      <div class="dual-btns">
+        <button type="button" data-cfilter="upcoming" class="${clubFixturesFilter === "upcoming" ? "on" : ""}">المباريات القادمة (${upcoming.length})</button>
+        <button type="button" data-cfilter="finished" class="${clubFixturesFilter === "finished" ? "on" : ""}">المباريات المنتهية (${finished.length})</button>
+      </div>
+      ${list(activeList)}
+    `;
+  }
+
+  if (teamTab === 1) {
+    return renderFullStandings(id);
+  }
+
+  if (teamTab === 2) {
+    const squad = data.players.filter(p => p.teamId === id);
+    const forwards = squad.filter(p => (p.position || "").includes("هجوم") || (p.position || "").includes("مهاجم"));
+    const mids = squad.filter(p => (p.position || "").includes("وسط"));
+    const others = squad.filter(p => !forwards.includes(p) && !mids.includes(p));
+
+    return `
+      <div class="card">
+        <h3>المدرب</h3>
+        <div class="mini-card row">
+          <div style="display:flex;align-items:center;gap:10px">
+            ${img(t.logo, "player-mini")}
+            <div>
+              <b>${esc(t.coach) || "غير محدد"}</b>
+              ${t.coachAge ? `<div class="help">${esc(t.coachAge)} سنة</div>` : ""}
+            </div>
+          </div>
+        </div>
+      </div>
+      <hr class="section-divider">
+      <div class="card">
+        <h3>المهاجمون (${forwards.length})</h3>
+        ${forwards.map(playerRow).join("") || `<p class="center help">لا يوجد مهاجمون مسجلون</p>`}
+      </div>
+      <hr class="section-divider">
+      <div class="card">
+        <h3>خط الوسط (${mids.length})</h3>
+        ${mids.map(playerRow).join("") || `<p class="center help">لا يوجد لاعبو وسط مسجلون</p>`}
+      </div>
+      ${others.length ? `<hr class="section-divider"><div class="card"><h3>مراكز أخرى (${others.length})</h3>${others.map(playerRow).join("")}</div>` : ""}
+    `;
+  }
+
+  if (teamTab === 3) {
+    const squadCount = data.players.filter(p => p.teamId === id).length;
+    return `
+      <div class="mini-card">
+        <div class="help">النادي</div>
+        <b>${esc(t.name)}</b>
+      </div>
+      <div class="mini-card">
+        <div class="help">المدرب</div>
+        <b>${esc(t.coach) || "غير محدد"}${t.coachAge ? ` (${esc(t.coachAge)} سنة)` : ""}</b>
+      </div>
+      <div class="mini-card">
+        <div class="help">المنطقة</div>
+        <b>${esc(t.town) || "غير محددة"}</b>
+      </div>
+      <div class="mini-card">
+        <div class="help">عدد اللاعبين</div>
+        <b>${squadCount}</b>
+      </div>
+    `;
+  }
+
+  let yellowCards = 0, redCards = 0, goalsScored = 0, assistsCount = 0;
+  data.matches.forEach(m => {
+    (m.events || []).forEach(ev => {
+      if (ev.teamId !== id) return;
+      if (!ev.type || ev.type === "goal") {
+        goalsScored++;
+        if (ev.assistId) assistsCount++;
+      } else if (ev.type === "yellow") yellowCards++;
+      else if (ev.type === "red") redCards++;
+    });
+  });
+  const totalGoals = Math.max(r.gf, goalsScored);
+  const cleanSheets = ms.filter(m => played(m) && ((m.team1Id === id && +m.score2 === 0) || (m.team2Id === id && +m.score1 === 0))).length;
+
+  return `
+    <div class="card">
+      <h3>إحصائيات النادي — ${esc(t.name)}</h3>
+      <div class="stats-grid">
+        <div class="stat-card"><div class="help">المباريات</div><div class="stat-num">${r.p}</div></div>
+        <div class="stat-card"><div class="help">الأهداف المسجلة</div><div class="stat-num">${totalGoals}</div></div>
+        <div class="stat-card"><div class="help">الأهداف المستقبلة</div><div class="stat-num">${r.ga}</div></div>
+        <div class="stat-card"><div class="help">التمريرات الحاسمة</div><div class="stat-num">${assistsCount}</div></div>
+        <div class="stat-card"><div class="help">شباك نظيفة</div><div class="stat-num">${cleanSheets}</div></div>
+        <div class="stat-card"><div class="help">الانتصارات</div><div class="stat-num">${r.w}</div></div>
+        <div class="stat-card"><div class="help">التعادلات</div><div class="stat-num">${r.d}</div></div>
+        <div class="stat-card"><div class="help">الهزائم</div><div class="stat-num">${r.l}</div></div>
+        <div class="stat-card"><div class="help">بطاقات صفراء</div><div class="stat-num">${yellowCards}</div></div>
+        <div class="stat-card"><div class="help">بطاقات حمراء</div><div class="stat-num">${redCards}</div></div>
+      </div>
+    </div>
+  `;
+}
+
 async function importDataFromJsonFile(file) {
   if (!file) return;
   const text = await file.text();
@@ -216,7 +474,11 @@ async function importDataFromJsonFile(file) {
       teamId: resolvedTeamId,
       position: p.position || "وسط",
       photo: p.photo || "",
+      thumbPhoto: p.thumbPhoto || "",
       age: p.age ? String(p.age) : "",
+      weight: p.weight ? String(p.weight) : "",
+      height: p.height ? String(p.height) : "",
+      foot: p.foot || "كلتا القدمين",
       town: p.town || "",
       createdAt: serverTimestamp()
     });
@@ -257,7 +519,7 @@ function renderFormatBuilder() {
           </div>
         </div>`;
       }).join("")}
-      <button id="genMatches" style="background:var(--main);color:var(--bg);font-weight:700">⚡ توليد ماتشات المجموعات</button>
+      <button id="genMatches" style="background:var(--main);color:var(--bg);font-weight:700">توليد ماتشات المجموعات</button>
     </div>`;
   }
 
@@ -275,7 +537,7 @@ function renderFormatBuilder() {
       </div>
       <div class="row">
         <button type="button" data-addslot="${fmt}">+ إضافة خانة فريق</button>
-        <button id="genMatches" style="background:var(--main);color:var(--bg);font-weight:700">⚡ توليد ماتشات الدوري</button>
+        <button id="genMatches" style="background:var(--main);color:var(--bg);font-weight:700">توليد ماتشات الدوري</button>
       </div>
     </div>`;
   }
@@ -301,12 +563,11 @@ function renderFormatBuilder() {
     </div>
     <div class="row">
       <button type="button" data-addslot="ko">+ إضافة مواجهة</button>
-      <button id="genMatches" style="background:var(--main);color:var(--bg);font-weight:700">⚡ توليد مواجهات الإقصائيات</button>
+      <button id="genMatches" style="background:var(--main);color:var(--bg);font-weight:700">توليد مواجهات الإقصائيات</button>
     </div>
   </div>`;
 }
 
-// توليد الماتشات الخام بدون جولة عشان توزعها أنت في صفحة الجولات
 async function generateMatchesForFormat() {
   const fmt = format();
   const todayStr = day(new Date());
@@ -327,6 +588,9 @@ async function generateMatchesForFormat() {
       score2: null,
       pen1: "",
       pen2: "",
+      isLive: false,
+      liveBaseSec: 0,
+      liveStartedAt: 0,
       events: [],
       createdAt: serverTimestamp()
     });
@@ -359,11 +623,10 @@ async function generateMatchesForFormat() {
 
   if (!count) return alert("اختار فريقين على الأقل الأول لتوليد الماتشات");
   await batch.commit();
-  alert(`تم توليد ${count} ماتش! روح دلوقتي على "تنظيم الجولات (زي يلا شوت)" عشان تختار ماتشات كل جولة.`);
+  alert(`تم توليد ${count} ماتش! روح دلوقتي على "تنظيم الجولات" عشان تختار ماتشات كل جولة.`);
   location.hash = "admin/rounds";
 }
 
-// صفحة تنظيم الجولات (زي يلا شوت)
 function renderRoundBuilder() {
   const unassigned = data.matches.filter(m => !m.round || isNaN(+m.round));
   const chosenMatchIds = new Set(roundDraft.slots.map(s => s.matchId).filter(Boolean));
@@ -379,7 +642,7 @@ function renderRoundBuilder() {
   });
 
   return `${backToAdmin()}
-    <h2>📅 تنظيم الجولات (زي يلا شوت)</h2>
+    <h2>تنظيم الجولات</h2>
     <p class="help">اختار رقم الجولة وتاريخها، وحدد ماتشات اليوم. أي ماتش تختاره بيختفي من القائمة اللي بعدها، وأي فريق عنده ماتش في الجولة دي مش هيظهر تاني.</p>
 
     <div class="card">
@@ -418,7 +681,7 @@ function renderRoundBuilder() {
 
       <div class="row">
         <button type="button" id="addRoundSlot">+ خانة ماتش إضافية</button>
-        <button type="button" id="saveRound" style="background:var(--main);color:var(--bg);font-weight:700">✅ حفظ الجولة ${esc(roundDraft.roundNum)}</button>
+        <button type="button" id="saveRound" style="background:var(--main);color:var(--bg);font-weight:700">حفظ الجولة ${esc(roundDraft.roundNum)}</button>
       </div>
     </div>
 
@@ -470,11 +733,11 @@ function renderMatchesByRounds(matchesArr) {
   let html = filterBar;
   for (const r of rounds) {
     const rMatches = matchesArr.filter(m => String(m.round) === String(r));
-    html += `<h3>📅 ${esc(roundText(r))}</h3>${list(rMatches)}`;
+    html += `<h3>${esc(roundText(r))}</h3>${list(rMatches)}`;
   }
   const noRound = matchesArr.filter(m => !m.round);
   if (noRound.length) {
-    html += `<h3>⏳ ماتشات لسه متحددتش جولتها</h3>${list(noRound)}`;
+    html += `<h3>ماتشات لسه متحددتش جولتها</h3>${list(noRound)}`;
   }
   return html;
 }
@@ -482,19 +745,7 @@ function renderMatchesByRounds(matchesArr) {
 function renderLeagueTab() {
   if (leagueTab === 0) return renderMatchesByRounds(data.matches);
 
-  if (leagueTab === 1) {
-    const groupsHtml = groupNames().map(g => `<div class="card scroll"><h3>${label(g)}</h3><table>
-      <tr><th>#</th><th>الفريق</th><th>لعب</th><th>ف</th><th>ت</th><th>خ</th><th>+/-</th><th>ن</th></tr>
-      ${table(g).map((r, i) => `<tr><td>${i + 1}</td><td><a href="#t/${r.id}">${esc(team(r.id).name)}</a></td><td>${r.p}</td><td>${r.w}</td><td>${r.d}</td><td>${r.l}</td><td dir="ltr">${r.gf - r.ga}</td><td><b>${r.pts}</b></td></tr>`).join("")}
-      </table>${format() === "ucl" ? '<p class="help">أول 8 يتأهلوا مباشرة، ومن 9 لـ24 يلعبوا ملحق.</p>' : ""}</div>`).join("");
-
-    const koHtml = format() === "league" ? "" : KO.map(k => {
-      const ms = data.matches.filter(m => m.group === k);
-      return ms.length ? `<h3>${k}</h3>${list(ms)}` : "";
-    }).join("");
-
-    return groupsHtml + koHtml;
-  }
+  if (leagueTab === 1) return renderFullStandings("");
 
   if (leagueTab === 2) {
     const sortedNews = [...data.news].sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
@@ -510,21 +761,41 @@ function renderLeagueTab() {
   if (leagueTab === 3) {
     const rows = data.players.map(p => ({ p, ...stats(p.id) })).filter(r => r.goals > 0)
       .sort((a, b) => b.goals - a.goals || b.assists - a.assists);
-    return `<div class="card scroll"><table><tr><th>#</th><th>اللاعب</th><th>الفريق</th><th>الأهداف</th></tr>
-      ${rows.map((r, i) => `<tr><td>${i + 1}</td><td><a href="#p/${r.p.id}">${img(r.p.photo)} ${esc(r.p.name)}</a></td><td>${esc(team(r.p.teamId).name)}</td><td><b>${r.goals}</b></td></tr>`).join("")}
-      </table>${rows.length ? "" : '<p class="center help">لسه مفيش أهداف متسجلة</p>'}</div>`;
+    return `<div class="card shaded-list">
+      ${rows.length ? rows.map((r, i) => `<div class="row shaded-row">
+        <a href="#p/${r.p.id}" style="display:flex;align-items:center;gap:8px">
+          <b>${i + 1}.</b>
+          ${img(r.p.thumbPhoto || r.p.photo, "player-mini")}
+          <div>
+            <b>${esc(r.p.name)}</b>
+            <div class="help"><a href="#t/${r.p.teamId}">${esc(team(r.p.teamId).name)}</a></div>
+          </div>
+        </a>
+        <b>${r.goals}</b>
+      </div>`).join("") : `<p class="center help">لسه مفيش أهداف متسجلة</p>`}
+    </div>`;
   }
 
   if (leagueTab === 4) {
     const rows = data.players.map(p => ({ p, ...stats(p.id) })).filter(r => r.contrib > 0)
       .sort((a, b) => b.contrib - a.contrib || b.goals - a.goals);
-    return `<div class="card scroll"><table><tr><th>#</th><th>اللاعب</th><th>أهداف</th><th>صناعة</th><th>المجموع</th></tr>
-      ${rows.map((r, i) => `<tr><td>${i + 1}</td><td><a href="#p/${r.p.id}">${img(r.p.photo)} ${esc(r.p.name)}</a></td><td>${r.goals}</td><td>${r.assists}</td><td><b>${r.contrib}</b></td></tr>`).join("")}
-      </table>${rows.length ? "" : '<p class="center help">لسه مفيش مساهمات متسجلة</p>'}</div>`;
+    return `<div class="card shaded-list">
+      ${rows.length ? rows.map((r, i) => `<div class="row shaded-row">
+        <a href="#p/${r.p.id}" style="display:flex;align-items:center;gap:8px">
+          <b>${i + 1}.</b>
+          ${img(r.p.thumbPhoto || r.p.photo, "player-mini")}
+          <div>
+            <b>${esc(r.p.name)}</b>
+            <div class="help">أهداف ${r.goals} • صناعة ${r.assists}</div>
+          </div>
+        </a>
+        <b>${r.contrib}</b>
+      </div>`).join("") : `<p class="center help">لسه مفيش مساهمات متسجلة</p>`}
+    </div>`;
   }
 }
 
-const backToAdmin = () => `<div class="row" style="margin-bottom:10px"><a class="btn" href="#admin">⬅️ رجوع للإعدادات</a></div>`;
+const backToAdmin = () => `<div class="row" style="margin-bottom:10px"><a class="btn" href="#admin">رجوع للإعدادات</a></div>`;
 
 function renderTeamsManager(field) {
   const q = teamSearch.trim().toLowerCase();
@@ -541,19 +812,19 @@ function renderTeamsManager(field) {
   }
 
   const modeBar = `<div class="tabs">
-    <button type="button" data-tmode="add" class="${teamMode === "add" ? "on" : ""}">➕ إضافة فريق جديد (${data.teams.length}/32)</button>
-    <button type="button" data-tmode="edit" class="${teamMode === "edit" ? "on" : ""}">✏️ تعديل فريق (${data.teams.length})</button>
+    <button type="button" data-tmode="add" class="${teamMode === "add" ? "on" : ""}">إضافة فريق (${data.teams.length}/32)</button>
+    <button type="button" data-tmode="edit" class="${teamMode === "edit" ? "on" : ""}">تعديل فريق (${data.teams.length})</button>
   </div>`;
 
   const searchBox = `<div class="card">
-    <label>🔍 بحث بالكتابة (اسم الفريق، المدرب، أو المنطقة)
+    <label>بحث بالكتابة (اسم الفريق، المدرب، أو المنطقة)
       <input id="teamSearchInput" type="search" value="${esc(teamSearch)}" placeholder="اكتب اسم الفريق أو المدرب أو المنطقة هنا...">
     </label>
   </div>`;
 
   if (teamMode === "add") {
     return `${backToAdmin()}
-      <h2>🛡️ إدارة الفرق</h2>
+      <h2>إدارة الفرق</h2>
       ${modeBar}
       <form id="team" class="card"><h3>إضافة فريق جديد (${data.teams.length}/32)</h3>
         ${field("اسم الفريق", `<input name="name" required>`)}
@@ -566,7 +837,7 @@ function renderTeamsManager(field) {
   }
 
   return `${backToAdmin()}
-    <h2>🛡️ تعديل بيانات ولوجو فريق</h2>
+    <h2>تعديل بيانات ولوجو فريق</h2>
     ${modeBar}
     ${searchBox}
 
@@ -577,7 +848,7 @@ function renderTeamsManager(field) {
           const active = selectedT && selectedT.id === t.id;
           return `<button type="button" data-pickteam="${t.id}" class="row" style="width:100%;text-align:start;${active ? "background:var(--main);color:var(--bg);font-weight:700" : ""}">
             <span>${img(t.logo)} ${esc(t.name)} <small style="opacity:.85">${t.coach ? "• " + esc(t.coach) : ""}${t.town ? " (" + esc(t.town) + ")" : ""}</small></span>
-            <span>${active ? "محدد ✓" : "تعديل"}</span>
+            <span>${active ? "محدد" : "تعديل"}</span>
           </button>`;
         }).join("") : `<p class="help center">مفيش فريق مطابق للبحث</p>`}
       </div>
@@ -620,33 +891,38 @@ function renderPlayersManager(opts, field) {
   }
 
   const modeBar = `<div class="tabs">
-    <button type="button" data-pmode="add" class="${playerMode === "add" ? "on" : ""}">➕ إضافة لاعب جديد</button>
-    <button type="button" data-pmode="edit" class="${playerMode === "edit" ? "on" : ""}">✏️ تعديل لاعب (${data.players.length})</button>
+    <button type="button" data-pmode="add" class="${playerMode === "add" ? "on" : ""}">إضافة لاعب جديد</button>
+    <button type="button" data-pmode="edit" class="${playerMode === "edit" ? "on" : ""}">تعديل لاعب (${data.players.length})</button>
   </div>`;
 
   const searchBox = `<div class="card">
-    <label>🔍 بحث بالكتابة (اسم اللاعب، الفريق، أو المركز)
+    <label>بحث بالكتابة (اسم اللاعب، الفريق، أو المركز)
       <input id="playerSearchInput" type="search" value="${esc(playerSearch)}" placeholder="اكتب اسم اللاعب أو الفريق هنا...">
     </label>
   </div>`;
 
   if (playerMode === "add") {
     return `${backToAdmin()}
-      <h2>👟 إدارة اللعيبة</h2>
+      <h2>إدارة اللعيبة</h2>
       ${modeBar}
       <form id="player" class="card"><h3>إضافة لاعب جديد</h3>
         ${field("اسم اللاعب", `<input name="name" required>`)}
         ${field("الفريق", `<select name="teamId" required>${opts()}</select>`)}
-        ${field("المركز", `<select name="position"><option>حارس</option><option>دفاع</option><option>وسط</option><option>هجوم</option></select>`)}
-        ${field("صورة اللاعب (اختياري)", `<input name="file" type="file" accept="image/*">`)}
-        ${field("السن", `<input name="age" type="number">`)}
+        ${field("المركز", `<input name="position" placeholder="مثال: قلب الهجوم / وسط / دفاع / حارس">`)}
+        ${field("الصورة المصغرة (اختياري)", `<input name="thumbFile" type="file" accept="image/*">`)}
+        ${field("الصورة الكبيرة (اختياري)", `<input name="largeFile" type="file" accept="image/*">`)}
+        ${field("العمر (سنة)", `<input name="age" type="number">`)}
+        ${field("الوزن (كجم)", `<input name="weight" type="number">`)}
+        ${field("الطول (سم)", `<input name="height" type="number">`)}
+        ${field("القدم", `<select name="foot"><option>كلتا القدمين</option><option>اليمنى</option><option>اليسرى</option></select>`)}
         ${field("المنطقة", `<input name="town">`)}
         <button>إضافة اللاعب</button>
       </form>`;
   }
 
+  const st = selectedP ? stats(selectedP.id) : null;
   return `${backToAdmin()}
-    <h2>👟 تعديل بيانات وصورة لاعب</h2>
+    <h2>تعديل بيانات وصور وإحصائيات لاعب</h2>
     ${modeBar}
     ${searchBox}
 
@@ -656,8 +932,8 @@ function renderPlayersManager(opts, field) {
         ${filteredPlayers.length ? filteredPlayers.map(p => {
           const active = selectedP && selectedP.id === p.id;
           return `<button type="button" data-pickplayer="${p.id}" class="row" style="width:100%;text-align:start;${active ? "background:var(--main);color:var(--bg);font-weight:700" : ""}">
-            <span>${img(p.photo)} ${esc(p.name)} <small style="opacity:.85">(${esc(team(p.teamId).name)} • ${esc(p.position || "")})</small></span>
-            <span>${active ? "محدد ✓" : "تعديل"}</span>
+            <span>${img(p.thumbPhoto || p.photo, "player-mini")} ${esc(p.name)} <small style="opacity:.85">(${esc(team(p.teamId).name)} • ${esc(p.position || "")})</small></span>
+            <span>${active ? "محدد" : "تعديل"}</span>
           </button>`;
         }).join("") : `<p class="help center">مفيش لاعب مطابق للبحث</p>`}
       </div>
@@ -666,31 +942,45 @@ function renderPlayersManager(opts, field) {
     ${selectedP ? `<form id="editPlayerForm" data-pid="${selectedP.id}" class="card">
       <div class="row" style="margin-bottom:4px">
         <h3>تعديل: ${esc(selectedP.name)}</h3>
-        ${selectedP.photo ? img(selectedP.photo, "big") : ""}
+        <div class="row" style="margin:0">
+          ${selectedP.thumbPhoto ? img(selectedP.thumbPhoto, "player-mini") : ""}
+          ${selectedP.photo ? img(selectedP.photo, "big") : ""}
+        </div>
       </div>
       ${field("اسم اللاعب", `<input name="name" value="${esc(selectedP.name)}" required>`)}
       ${field("الفريق", `<select name="teamId" required>${opts(selectedP.teamId)}</select>`)}
-      ${field("المركز", `<select name="position">
-        ${["حارس", "دفاع", "وسط", "هجوم"].map(pos => `<option ${selectedP.position === pos ? "selected" : ""}>${pos}</option>`).join("")}
-      </select>`)}
-      ${field("تغيير أو إضافة صورة اللاعب", `<input name="file" type="file" accept="image/*">`)}
+      ${field("المركز", `<input name="position" value="${esc(selectedP.position ?? "")}">`)}
+      ${field("رفع / تغيير الصورة المصغرة", `<input name="thumbFile" type="file" accept="image/*">`)}
+      ${field("رفع / تغيير الصورة الكبيرة", `<input name="largeFile" type="file" accept="image/*">`)}
       <label style="display:flex;align-items:center;gap:8px;font-weight:400">
         <input type="checkbox" name="removePhoto" style="width:auto">
-        <span>إزالة الصورة الحالية</span>
+        <span>إزالة الصور الحالية</span>
       </label>
-      ${field("السن", `<input name="age" type="number" value="${esc(selectedP.age ?? "")}">`)}
+      ${field("العمر (سنة)", `<input name="age" type="number" value="${esc(selectedP.age ?? "")}">`)}
+      ${field("الوزن (كجم)", `<input name="weight" type="number" value="${esc(selectedP.weight ?? "")}">`)}
+      ${field("الطول (سم)", `<input name="height" type="number" value="${esc(selectedP.height ?? "")}">`)}
+      ${field("القدم", `<select name="foot">
+        ${["كلتا القدمين", "اليمنى", "اليسرى"].map(ft => `<option ${selectedP.foot === ft ? "selected" : ""}>${ft}</option>`).join("")}
+      </select>`)}
       ${field("المنطقة", `<input name="town" value="${esc(selectedP.town ?? "")}">`)}
+      <hr style="border-color:#8883;margin:6px 0">
+      <b>تعديل إحصائيات اللاعب الإضافية</b>
+      ${field("رجل المباراة (عدد المرات)", `<input name="motm" type="number" min="0" value="${esc(selectedP.motm ?? 0)}">`)}
+      ${field("مشاركات إضافية", `<input name="bonusApps" type="number" min="0" value="${esc(selectedP.bonusApps ?? 0)}">`)}
+      ${field("أهداف إضافية", `<input name="bonusGoals" type="number" min="0" value="${esc(selectedP.bonusGoals ?? 0)}">`)}
+      ${field("صناعة أهداف إضافية", `<input name="bonusAssists" type="number" min="0" value="${esc(selectedP.bonusAssists ?? 0)}">`)}
+      <p class="help">الإجمالي الحالي: مشاركات ${st.appearances} • أهداف ${st.goals} • صناعة ${st.assists} • رجل المباراة ${st.motm}</p>
       <div class="row">
         <button>حفظ التعديلات</button>
         <button type="button" data-del="players/${selectedP.id}" style="border-color:#ef4444;color:#ef4444">حذف اللاعب</button>
       </div>
-    </form>` : `<p class="card center">اختار لاعب من البحث عشان تعدل بياناته وصورته</p>`}`;
+    </form>` : `<p class="card center">اختار لاعب من البحث عشان تعدل بياناته وصوره</p>`}`;
 }
 
 const pages = {
   "": () => `<div class="cal-bar">
       <div class="cal-picker">
-        <span>📅</span>
+        <span>التاريخ</span>
         <input id="topCal" type="date" value="${currentDate()}" aria-label="اختار التاريخ">
       </div>
       <div class="row" style="margin:0;gap:4px">
@@ -703,16 +993,16 @@ const pages = {
       `<button data-day="${n}" class="${offset === n ? "on" : ""}">${t}</button>`).join("")}</div>
     ${list(data.matches.filter(m => dateOf(m) === currentDate()))}`,
 
-  leagues: () => `<h2>🏆 الدوريات والبطولات</h2>
+  leagues: () => `<h2>الدوريات والبطولات</h2>
     <a class="card row" href="#league">
       <div>
-        <b style="font-size:1.1rem">🌙 ${esc(leagueTitle())}</b>
+        <b style="font-size:1.1rem">${esc(leagueTitle())}</b>
         <div class="help">${esc(FORMATS[format()])} • ${data.teams.length} فريق</div>
       </div>
-      <span>⬅️</span>
+      <span>عرض</span>
     </a>`,
 
-  league: () => `<h2>🌙 ${esc(leagueTitle())}</h2>
+  league: () => `<h2>${esc(leagueTitle())}</h2>
     <div class="tabs">
       ${LEAGUE_TABS.map((t, i) => `<button data-ltab="${i}" class="${leagueTab === i ? "on" : ""}">${t}</button>`).join("")}
     </div>
@@ -721,9 +1011,16 @@ const pages = {
   m: id => {
     const m = data.matches.find(x => x.id === id);
     if (!m) return "الماتش مش موجود";
-    return `${matchCard(m)}<div class="card"><p>البطولة: ${esc(leagueTitle())}</p><p>الحكم: ${esc(m.referee) || "لم يحدد"}</p></div>
-      <h3>أحداث الماتش</h3>
-      ${renderMatchTimeline(m)}
+    return `${matchCard(m)}
+      ${admin ? `<div class="row">
+        <button type="button" data-togglelive="${m.id}" class="${m.isLive ? "on" : ""}">${m.isLive ? "إيقاف التايمر" : "بدء المباراة"}</button>
+        ${m.isLive || (+m.liveBaseSec > 0) ? `<button type="button" data-resetclock="${m.id}">تصفير التايمر</button>` : ""}
+      </div>` : ""}
+      <div class="row">
+        <a class="btn mini-card" style="flex:1;margin:0;text-align:center" href="#t/${m.team1Id}">${esc(team(m.team1Id).name)}</a>
+        <a class="btn mini-card" style="flex:1;margin:0;text-align:center" href="#t/${m.team2Id}">${esc(team(m.team2Id).name)}</a>
+      </div>
+      ${renderMatchSubTabs(m)}
       ${admin ? goalForm(m) + `<div class="row"><button data-edit="${m.id}">تعديل الماتش</button> <button data-del="matches/${m.id}">حذف الماتش</button></div>` : ""}`;
   },
 
@@ -733,24 +1030,45 @@ const pages = {
     const ranks = groupNames().map(g => [g, table(g).findIndex(x => x.id === id)]).filter(x => x[1] >= 0)
       .map(([g, i]) => `المركز ${i + 1} في ${label(g)}`).join("، ") || "لسه ملوش ترتيب";
     return `<div class="center">${img(t.logo, "big")}<h2>${esc(t.name)}</h2>
-      <p>المدرب: ${esc(t.coach) || "غير محدد"}${t.coachAge ? "، " + esc(t.coachAge) + " سنة" : ""}</p><p>المنطقة: ${esc(t.town) || "غير محددة"}</p></div>
-      <a class="card center" href="#league" onclick="window._goRank=1">الترتيب: ${ranks}</a>
-      <p class="card center">لعب ${r.p} | فاز ${r.w} | تعادل ${r.d} | خسر ${r.l} | له ${r.gf} | عليه ${r.ga}</p>
-      <div class="days"><button data-past="0" class="${past ? "" : "on"}">الماتشات الجاية</button><button data-past="1" class="${past ? "on" : ""}">الماتشات الفائتة</button></div>
-      ${list(ms.filter(m => played(m) === past))}
-      <h3>اللعيبة</h3>${data.players.filter(p => p.teamId === id).map(playerRow).join("") || "<p>لسه مفيش</p>"}
-      ${admin ? infoForm("teams", t, id, [["coach", "اسم المدرب"], ["coachAge", "سن المدرب"], ["town", "منطقة الفريق"]]) : ""}`;
+      <p class="help">الترتيب: ${ranks}</p></div>
+      <div class="tabs">
+        ${TEAM_TABS.map((tabName, idx) => `<button type="button" data-ttab="${idx}" class="${teamTab === idx ? "on" : ""}">${tabName}</button>`).join("")}
+      </div>
+      ${renderTeamProfileTab(id, t, ms, r)}
+      ${admin ? infoForm("teams", t, id, [["name", "اسم الفريق"], ["coach", "اسم المدرب"], ["coachAge", "سن المدرب"], ["town", "منطقة الفريق"]]) : ""}`;
   },
 
   p: id => {
     const p = player(id);
     if (!p) return "اللاعب مش موجود";
     const s = stats(id);
-    return `<div class="center">${img(p.photo, "big")}<h2>${esc(p.name)}</h2><p>${esc(p.position)} | <a href="#t/${p.teamId}">${esc(team(p.teamId).name)}</a></p>
-      <p>السن: ${esc(p.age) || "غير محدد"} | منين: ${esc(p.town) || "غير محدد"}</p></div>
-      <p class="card center">أهداف ${s.goals} | أسيست ${s.assists} | مساهمات ${s.contrib}${s.yellows ? ` | أصفر ${s.yellows}` : ""}${s.reds ? ` | أحمر ${s.reds}` : ""}</p>
-      <h3>ماتشات شارك بأحداث فيها</h3>${list(data.matches.filter(m => (m.events || []).some(e => e.playerId === id || e.assistId === id)))}
-      ${admin ? infoForm("players", p, id, [["age", "السن"], ["town", "منين"]]) + `<button data-del="players/${id}">حذف اللاعب</button>` : ""}`;
+    return `<div class="card center">
+      ${img(p.photo || p.thumbPhoto, "player-big")}
+      <h2 style="margin-top:10px">${esc(p.name)}</h2>
+      <p class="help">الفريق: <a href="#t/${p.teamId}"><b>${esc(team(p.teamId).name)}</b></a></p>
+      <div class="stats-grid" style="text-align:center">
+        <div class="stat-card"><div class="help">المركز</div><b>${esc(p.position) || "غير محدد"}</b></div>
+        <div class="stat-card"><div class="help">العمر</div><b>${p.age ? esc(p.age) + " سنة" : "غير محدد"}</b></div>
+        <div class="stat-card"><div class="help">الوزن</div><b>${p.weight ? esc(p.weight) + " كجم" : "غير محدد"}</b></div>
+        <div class="stat-card"><div class="help">الطول</div><b>${p.height ? esc(p.height) + " سم" : "غير محدد"}</b></div>
+        <div class="stat-card"><div class="help">القدم</div><b>${esc(p.foot) || "كلتا القدمين"}</b></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>إحصائيات اللاعب</h3>
+      <div class="stats-grid">
+        <div class="stat-card"><div class="help">المشاركات</div><div class="stat-num">${s.appearances}</div></div>
+        <div class="stat-card"><div class="help">الأهداف</div><div class="stat-num">${s.goals}</div></div>
+        <div class="stat-card"><div class="help">التمريرات الحاسمة</div><div class="stat-num">${s.assists}</div></div>
+        <div class="stat-card"><div class="help">رجل المباراة</div><div class="stat-num">${s.motm}</div></div>
+        <div class="stat-card"><div class="help">بطاقات صفراء</div><div class="stat-num">${s.yellows}</div></div>
+        <div class="stat-card"><div class="help">بطاقات حمراء</div><div class="stat-num">${s.reds}</div></div>
+      </div>
+    </div>
+
+    <h3>ماتشات شارك بأحداث فيها</h3>${list(data.matches.filter(m => (m.events || []).some(e => e.playerId === id || e.assistId === id)))}
+    ${admin ? infoForm("players", p, id, [["name", "اسم اللاعب"], ["position", "المركز"], ["age", "العمر"], ["weight", "الوزن"], ["height", "الطول"], ["foot", "القدم"], ["motm", "رجل المباراة"]]) + `<button data-del="players/${id}">حذف اللاعب</button>` : ""}`;
   },
 
   admin: sub => {
@@ -763,7 +1081,7 @@ const pages = {
 
     if (sub === "system") {
       return `${backToAdmin()}
-        <h2>⚙️ نظام البطولة وتوليد الماتشات</h2>
+        <h2>نظام البطولة وتوليد الماتشات</h2>
         <label class="card">اختار نظام البطولة
           <select id="format">
             ${Object.entries(FORMATS).map(([k, v]) => `<option value="${k}" ${k === format() ? "selected" : ""}>${v}</option>`).join("")}
@@ -787,10 +1105,10 @@ const pages = {
     if (sub === "matches") {
       const m = data.matches.find(x => x.id === editId) || {};
       return `${backToAdmin()}
-        <h2>⚽ إدارة الماتشات والجولات</h2>
+        <h2>إدارة الماتشات والجولات</h2>
         <div class="row">
-          <a class="btn" href="#admin/rounds" style="background:var(--main);color:var(--bg);font-weight:700">📅 تنظيم الجولات (زي يلا شوت)</a>
-          <button id="wipeMatches" style="border-color:#ef4444;color:#ef4444">🗑️ مسح كل الماتشات (${data.matches.length})</button>
+          <a class="btn" href="#admin/rounds" style="background:var(--main);color:var(--bg);font-weight:700">تنظيم الجولات</a>
+          <button id="wipeMatches" style="border-color:#ef4444;color:#ef4444">مسح كل الماتشات (${data.matches.length})</button>
         </div>
         <form id="match" class="card"><h3>${editId ? "عدّل الماتش (الجولة/الوقت/التاريخ/النتيجة)" : "ضيف ماتش يدوي"}</h3>
           ${field("المجموعة أو الدور", `<select name="group">${[...groupNames(), ...(format() === "league" ? [] : KO)].map(g => `<option ${g === m.group ? "selected" : ""}>${g}</option>`).join("")}</select>`)}
@@ -800,12 +1118,12 @@ const pages = {
           ${field("الحكم", `<input name="referee" value="${esc(m.referee || "")}">`)}
           <p class="help">سيب النتيجة فاضية، وهي هتزيد لوحدها لما تسجل الأجوان.</p>
           ${field("أجوان الفريق الأول", `<input name="score1" type="number" min="0" value="${esc(m.score1 ?? "")}">`)}${field("أجوان الفريق التاني", `<input name="score2" type="number" min="0" value="${esc(m.score2 ?? "")}">`)}<p class="help">ركلات الترجيح: للإقصائيات بس لو خلص تعادل.</p>${field("ركلات الأول", `<input name="pen1" type="number" min="0" value="${esc(m.pen1 ?? "")}">`)}${field("ركلات التاني", `<input name="pen2" type="number" min="0" value="${esc(m.pen2 ?? "")}">`)}<button>حفظ الماتش</button></form>
-        <div class="card"><h3>قائمة الماتشات بالجولات (اضغط لتسجيل هدف أو تعديل الموعد)</h3>${renderMatchesByRounds(data.matches)}</div>`;
+        <div class="card"><h3>قائمة الماتشات بالجولات</h3>${renderMatchesByRounds(data.matches)}</div>`;
     }
 
     if (sub === "news") {
       return `${backToAdmin()}
-        <h2>📰 إدارة الأخبار</h2>
+        <h2>إدارة الأخبار</h2>
         <form id="newsForm" class="card"><h3>انشر خبر جديد</h3>
           ${field("عنوان الخبر", `<input name="title" required>`)}
           ${field("التفاصيل", `<textarea name="body" rows="3" required style="font:inherit;padding:8px;border-radius:10px;border:1px solid #8885;background:var(--card);color:var(--text)"></textarea>`)}
@@ -815,12 +1133,12 @@ const pages = {
 
     return `<div class="row">
       <button id="logout">خروج</button>
-      <button id="wipeMatches">🗑️ مسح كل الماتشات</button>
+      <button id="wipeMatches">مسح كل الماتشات</button>
       <button id="wipe">مسح كل البيانات</button>
     </div>
 
     <div class="card">
-      <h3>📂 استيراد فرق ولاعيبة من ملف</h3>
+      <h3>استيراد فرق ولاعيبة من ملف</h3>
       <p class="help">ارفع ملف JSON يحتوي على الفرق واللعيبة عشان يتضافوا تلقائياً لقاعدة البيانات.</p>
       <label style="margin-top:8px">اختار ملف البيانات (JSON)
         <input id="importJsonFile" type="file" accept=".json,application/json">
@@ -831,12 +1149,12 @@ const pages = {
       <h3>إعدادات البطولة المنفصلة</h3>
       <p class="help">اختار القسم اللي عايز تظبطه في صفحة مستقلة:</p>
       <div style="display:grid;gap:8px;margin-top:10px">
-        <a class="btn card" style="margin:0" href="#admin/system">⚙️ 1. نظام البطولة وتوليد الماتشات (${esc(FORMATS[format()])})</a>
-        <a class="btn card" style="margin:0" href="#admin/rounds">📅 2. تنظيم الجولات (اختار ماتشات كل جولة زي يلا شوت)</a>
-        <a class="btn card" style="margin:0" href="#admin/teams">🛡️ الفرق (${data.teams.length})</a>
-        <a class="btn card" style="margin:0" href="#admin/players">👟 اللعيبة (${data.players.length})</a>
-        <a class="btn card" style="margin:0" href="#admin/matches">⚽ كل الماتشات (${data.matches.length})</a>
-        <a class="btn card" style="margin:0" href="#admin/news">📰 الأخبار (${data.news.length})</a>
+        <a class="btn mini-card" style="margin:0" href="#admin/system">نظام البطولة وتوليد الماتشات (${esc(FORMATS[format()])})</a>
+        <a class="btn mini-card" style="margin:0" href="#admin/rounds">تنظيم الجولات</a>
+        <a class="btn mini-card" style="margin:0" href="#admin/teams">الفرق (${data.teams.length})</a>
+        <a class="btn mini-card" style="margin:0" href="#admin/players">اللعيبة (${data.players.length})</a>
+        <a class="btn mini-card" style="margin:0" href="#admin/matches">كل الماتشات (${data.matches.length})</a>
+        <a class="btn mini-card" style="margin:0" href="#admin/news">الأخبار (${data.news.length})</a>
       </div>
     </div>`;
   }
@@ -845,21 +1163,35 @@ const pages = {
 const infoForm = (col, item, id, fields) => `<form id="info" data-path="${col}/${id}" class="card"><h3>تعديل البيانات</h3>
   ${fields.map(([k, title]) => `<label>${title}<input name="${k}" value="${esc(item[k] ?? "")}"></label>`).join("")}<button>حفظ</button></form>`;
 
+// تسجيل حدث في الماتش: عنوان مع سهم نازل لتحت على الشمال يفتح ويقفل في نفس الصفحة
 function goalForm(m) {
   const squad = data.players.filter(p => [m.team1Id, m.team2Id].includes(p.teamId));
-  if (!squad.length) return `<p class="card">عشان تسجل حدث أو جول، ضيف لعيبة الفريقين الأول من صفحة الأدمن.</p>`;
-  const opts = squad.map(p => `<option value="${p.id}">${esc(p.name)} (${esc(team(p.teamId).name)})</option>`).join("");
-  return `<form id="goal" data-id="${m.id}" class="card"><h3>تسجيل حدث في الماتش</h3>
-    <label>نوع الحدث
-      <select name="type">
-        <option value="goal">⚽ هدف</option>
-        <option value="yellow">🟨 كارت أصفر</option>
-        <option value="red">🟥 كارت أحمر (طرد)</option>
-      </select>
-    </label>
-    <label>اللاعب<select name="playerId" required><option value="">اختار اللاعب</option>${opts}</select></label>
-    <label>مين صنعه (للأهداف فقط)<select name="assistId"><option value="">محدش</option>${opts}</select></label>
-    <label>الدقيقة (مش لازم)<input name="minute" type="number" min="1"></label><button>إضافة الحدث</button></form>`;
+  const bodyContent = !squad.length
+    ? `<p class="help">عشان تسجل حدث أو جول، ضيف لعيبة الفريقين الأول من صفحة الأدمن.</p>`
+    : (() => {
+        const opts = squad.map(p => `<option value="${p.id}">${esc(p.name)} (${esc(team(p.teamId).name)})</option>`).join("");
+        return `<form id="goal" data-id="${m.id}" style="margin-top:10px">
+          <label>نوع الحدث
+            <select name="type">
+              <option value="goal">هدف</option>
+              <option value="yellow">كارت أصفر</option>
+              <option value="red">كارت أحمر (طرد)</option>
+            </select>
+          </label>
+          <label>اللاعب<select name="playerId" required><option value="">اختار اللاعب</option>${opts}</select></label>
+          <label>مين صنعه (للأهداف فقط)<select name="assistId"><option value="">محدش</option>${opts}</select></label>
+          <label>الدقيقة (مش لازم)<input name="minute" type="number" min="1"></label>
+          <button>إضافة الحدث</button>
+        </form>`;
+      })();
+
+  return `<div class="card">
+    <button type="button" class="acc-head" id="toggleEventForm" aria-expanded="${eventFormOpen ? "true" : "false"}">
+      <span>تسجيل حدث في الماتش</span>
+      <span class="acc-arrow">⌄</span>
+    </button>
+    ${eventFormOpen ? bodyContent : ""}
+  </div>`;
 }
 
 const score = (m, teamId, n) => ({
@@ -896,11 +1228,24 @@ document.addEventListener("submit", async e => {
   const f = e.target, v = Object.fromEntries(new FormData(f)), btn = f.querySelector("button");
   btn.disabled = true;
   try {
+    if (f.id === "fanPredForm") {
+      saveFanPred(f.dataset.mid, v.winner, v.pred1, v.pred2);
+      alert("تم تسجيل توقعك بنجاح!");
+      render();
+      return;
+    }
     if (f.id === "login") await signInWithEmailAndPassword(auth, v.email, v.pass);
-    else if (f.id === "team" || f.id === "player") {
+    else if (f.id === "team") {
       const image = v.file?.size ? await compress(v.file) : "";
       delete v.file;
-      await addDoc(collection(db, f.id + "s"), { ...v, [f.id === "team" ? "logo" : "photo"]: image, createdAt: serverTimestamp() });
+      await addDoc(collection(db, "teams"), { ...v, logo: image, createdAt: serverTimestamp() });
+    }
+    else if (f.id === "player") {
+      const thumbPhoto = v.thumbFile?.size ? await compress(v.thumbFile, 120) : "";
+      const photo = v.largeFile?.size ? await compress(v.largeFile, 500) : thumbPhoto;
+      delete v.thumbFile;
+      delete v.largeFile;
+      await addDoc(collection(db, "players"), { ...v, thumbPhoto, photo, createdAt: serverTimestamp() });
     }
     else if (f.id === "editTeamForm") {
       const tid = f.dataset.tid;
@@ -922,18 +1267,31 @@ document.addEventListener("submit", async e => {
     else if (f.id === "editPlayerForm") {
       const pid = f.dataset.pid;
       const currentP = player(pid);
-      let photoVal = currentP?.photo || "";
-      if (v.removePhoto) photoVal = "";
-      else if (v.file?.size) photoVal = await compress(v.file);
-      delete v.file;
+      let thumbVal = currentP?.thumbPhoto || "";
+      let largeVal = currentP?.photo || "";
+      if (v.removePhoto) { thumbVal = ""; largeVal = ""; }
+      else {
+        if (v.thumbFile?.size) thumbVal = await compress(v.thumbFile, 120);
+        if (v.largeFile?.size) largeVal = await compress(v.largeFile, 500);
+      }
+      delete v.thumbFile;
+      delete v.largeFile;
       delete v.removePhoto;
       await updateDoc(doc(db, "players", pid), {
         name: v.name,
         teamId: v.teamId,
         position: v.position,
         age: v.age || "",
+        weight: v.weight || "",
+        height: v.height || "",
+        foot: v.foot || "كلتا القدمين",
         town: v.town || "",
-        photo: photoVal
+        motm: +(v.motm || 0),
+        bonusApps: +(v.bonusApps || 0),
+        bonusGoals: +(v.bonusGoals || 0),
+        bonusAssists: +(v.bonusAssists || 0),
+        thumbPhoto: thumbVal,
+        photo: largeVal
       });
       alert("تم تحديث بيانات اللاعب بنجاح");
     }
@@ -947,7 +1305,7 @@ document.addEventListener("submit", async e => {
       v.score1 = v.score1 === "" ? null : +v.score1;
       v.score2 = v.score2 === "" ? null : +v.score2;
       if (editId) await updateDoc(doc(db, "matches", editId), v);
-      else await addDoc(collection(db, "matches"), { ...v, events: [], createdAt: serverTimestamp() });
+      else await addDoc(collection(db, "matches"), { ...v, isLive: false, liveBaseSec: 0, liveStartedAt: 0, events: [], createdAt: serverTimestamp() });
       editId = null;
     }
     else if (f.id === "info") await updateDoc(doc(db, ...f.dataset.path.split("/")), v);
@@ -984,38 +1342,71 @@ document.addEventListener("input", e => {
     teamSearch = e.target.value;
     render();
     const inp = $("#teamSearchInput");
-    if (inp) {
-      inp.focus();
-      const len = inp.value.length;
-      inp.setSelectionRange(len, len);
-    }
+    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
   }
   else if (e.target.id === "playerSearchInput") {
     playerSearch = e.target.value;
     render();
     const inp = $("#playerSearchInput");
-    if (inp) {
-      inp.focus();
-      const len = inp.value.length;
-      inp.setSelectionRange(len, len);
-    }
+    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
   }
 });
 
 document.addEventListener("click", async e => {
   if (e.target.closest('a[href="#"]')) offset = 0;
 
+  // الضغط على اسم/لوجو الفرقة يفتح البروفايل مباشرة دون فتح صفحة الماتش
+  const teamBtn = e.target.closest("[data-open-team]");
+  if (teamBtn) {
+    e.stopPropagation();
+    const tid = teamBtn.dataset.openTeam;
+    if (tid) location.hash = `t/${tid}`;
+    return;
+  }
+
+  // الضغط على باقي كارت الماتش يفتح صفحة الماتش
+  const matchBox = e.target.closest("[data-open-match]");
+  if (matchBox && !e.target.closest("a, button, input, select")) {
+    const mid = matchBox.dataset.openMatch;
+    if (mid) location.hash = `m/${mid}`;
+    return;
+  }
+
   const b = e.target.closest("button");
   if (!b) return;
+  if (b.id === "toggleEventForm") {
+    eventFormOpen = !eventFormOpen;
+    render();
+    return;
+  }
+
   const d = b.dataset;
   try {
+    if (d.mtab) { matchTab = d.mtab; render(); return; }
+    if (d.ssub) { scorerSubTab = d.ssub; render(); return; }
+    if (d.cfilter) { clubFixturesFilter = d.cfilter; render(); return; }
+    if (d.togglelive) {
+      const m = data.matches.find(x => x.id === d.togglelive);
+      if (!m) return;
+      if (m.isLive) {
+        const elapsed = (+m.liveBaseSec || 0) + Math.floor((Date.now() - (+m.liveStartedAt || Date.now())) / 1000);
+        await updateDoc(doc(db, "matches", m.id), { isLive: false, liveBaseSec: elapsed, liveStartedAt: 0 });
+      } else {
+        await updateDoc(doc(db, "matches", m.id), { isLive: true, liveStartedAt: Date.now() });
+      }
+      return;
+    }
+    if (d.resetclock) {
+      await updateDoc(doc(db, "matches", d.resetclock), { isLive: false, liveBaseSec: 0, liveStartedAt: 0 });
+      return;
+    }
     if (d.tmode) { teamMode = d.tmode; render(); return; }
     if (d.pickteam) { editTeamId = d.pickteam; render(); return; }
     if (d.pmode) { playerMode = d.pmode; render(); return; }
     if (d.pickplayer) { editPlayerId = d.pickplayer; render(); return; }
-    if (d.ltab !== undefined) { leagueTab = +d.ltab; render(); }
-    if (d.rfilter !== undefined) { roundFilter = d.rfilter; render(); }
-    if (d.past) { past = d.past === "1"; render(); }
+    if (d.ttab !== undefined) { teamTab = +d.ttab; render(); return; }
+    if (d.ltab !== undefined) { leagueTab = +d.ltab; render(); return; }
+    if (d.rfilter !== undefined) { roundFilter = d.rfilter; render(); return; }
     if (d.day !== undefined) { offset = +d.day; render(); }
     if (d.step) { offset += +d.step; render(); }
     if (d.addslot) {
@@ -1095,37 +1486,17 @@ document.addEventListener("change", async e => {
     finally { el.value = ""; }
     return;
   }
-  if (el.id === "topCal") {
-    setDateByString(el.value);
-    return;
-  }
+  if (el.id === "topCal") { setDateByString(el.value); return; }
   if (el.id === "format") {
     try { await setDoc(doc(db, "settings", "main"), { format: el.value }, { merge: true }); el.blur(); render(); }
     catch (err) { alert("حصلت مشكلة: " + err.message); }
     return;
   }
-  if (el.id === "koRound") {
-    draft.ko.round = el.value;
-    return;
-  }
-  if (el.id === "rDraftNum") {
-    roundDraft.roundNum = el.value;
-    render();
-    return;
-  }
-  if (el.id === "rDraftDate") {
-    roundDraft.date = el.value;
-    return;
-  }
-  if (el.dataset.rslot !== undefined) {
-    roundDraft.slots[+el.dataset.rslot].matchId = el.value;
-    render();
-    return;
-  }
-  if (el.dataset.rtime !== undefined) {
-    roundDraft.slots[+el.dataset.rtime].time = el.value;
-    return;
-  }
+  if (el.id === "koRound") { draft.ko.round = el.value; return; }
+  if (el.id === "rDraftNum") { roundDraft.roundNum = el.value; render(); return; }
+  if (el.id === "rDraftDate") { roundDraft.date = el.value; return; }
+  if (el.dataset.rslot !== undefined) { roundDraft.slots[+el.dataset.rslot].matchId = el.value; render(); return; }
+  if (el.dataset.rtime !== undefined) { roundDraft.slots[+el.dataset.rtime].time = el.value; return; }
   if (el.dataset.slot) {
     const [fmt, grp, idx] = el.dataset.slot.split("|");
     if (grp === "main") draft[fmt][+idx] = el.value;
@@ -1139,7 +1510,13 @@ document.addEventListener("change", async e => {
   }
 });
 
-// السحب يمين وشمال
+setInterval(() => {
+  document.querySelectorAll("[data-clock-match]").forEach(el => {
+    const m = data.matches.find(x => x.id === el.dataset.clockMatch);
+    if (m) el.textContent = getMatchClockLabel(m);
+  });
+}, 1000);
+
 let x = 0, y = 0;
 addEventListener("touchstart", e => { x = e.touches[0].clientX; y = e.touches[0].clientY; });
 addEventListener("touchend", e => {
@@ -1153,6 +1530,9 @@ addEventListener("touchend", e => {
   } else if (page === "league") {
     if (dx > 0 && leagueTab < LEAGUE_TABS.length - 1) { leagueTab++; render(); }
     else if (dx < 0 && leagueTab > 0) { leagueTab--; render(); }
+  } else if (page === "t") {
+    if (dx > 0 && teamTab < TEAM_TABS.length - 1) { teamTab++; render(); }
+    else if (dx < 0 && teamTab > 0) { teamTab--; render(); }
   }
 });
 
@@ -1164,7 +1544,13 @@ function applyTheme() {
 $("#theme").onchange = e => { localStorage.setItem("theme", e.target.value); applyTheme(); };
 applyTheme();
 
-addEventListener("hashchange", () => { if (!location.hash.startsWith("#admin")) editId = null; render(); scrollTo(0, 0); });
+addEventListener("hashchange", () => {
+  if (!location.hash.startsWith("#admin")) editId = null;
+  if (!location.hash.startsWith("#t/")) { teamTab = 0; clubFixturesFilter = "upcoming"; }
+  if (!location.hash.startsWith("#m/")) { matchTab = "details"; scorerSubTab = "scorers"; eventFormOpen = false; }
+  render();
+  scrollTo(0, 0);
+});
 onAuthStateChanged(auth, u => { admin = u?.email === ADMIN; render(); });
 Object.keys(data).forEach(k => onSnapshot(collection(db, k),
   s => { data[k] = s.docs.map(d => ({ id: d.id, ...d.data() })); refresh(); },
