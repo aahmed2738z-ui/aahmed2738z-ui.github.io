@@ -20,6 +20,13 @@ let playerMode = "add", playerSearch = "", editPlayerId = "";
 let teamMode = "add", teamSearch = "", editTeamId = "";
 let eventFormOpen = false;
 
+let twoLegged = false;
+let autoRounds = true;
+let roundStartDate = new Date().toLocaleDateString("en-CA");
+let roundStartTime = "21:00";
+let roundStepMin = 60;
+let manualGroup = "الدوري", manualRound = "1", manualT1 = "", manualT2 = "", manualDate = new Date().toLocaleDateString("en-CA"), manualTime = "21:00";
+
 const TEAM_TABS = ["المباريات", "الترتيب", "اللاعبون", "المعلومات", "الإحصائيات"];
 
 const draft = {
@@ -66,6 +73,62 @@ const sorted = list => [...list].sort((a, b) =>
   dateOf(a).localeCompare(dateOf(b)) ||
   String(a.time || "").localeCompare(String(b.time || ""))
 );
+
+function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function addMin(timeStr, mins) {
+  if (!timeStr) return "";
+  const [h, m] = String(timeStr).split(":").map(Number);
+  if (isNaN(h) || isNaN(m)) return timeStr;
+  const total = ((h * 60 + m + (+mins || 0)) % 1440 + 1440) % 1440;
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
+
+function addDays(dateStr, days) {
+  const d = dateStr ? new Date(`${dateStr}T12:00:00`) : new Date();
+  if (isNaN(d.getTime())) return day(new Date());
+  d.setDate(d.getDate() + (+days || 0));
+  return day(d);
+}
+
+function roundRobin(teamIds, isTwoLegged = false) {
+  const listIds = [...teamIds];
+  if (listIds.length < 2) return [];
+  if (listIds.length % 2 === 1) listIds.push(null);
+
+  const n = listIds.length;
+  const roundsCount = n - 1;
+  const half = n / 2;
+  const rot = [...listIds];
+  const leg1 = [];
+
+  for (let r = 0; r < roundsCount; r++) {
+    const dayMatches = [];
+    for (let i = 0; i < half; i++) {
+      const a = rot[i], b = rot[n - 1 - i];
+      if (!a || !b) continue;
+      const t1 = (r + i) % 2 === 0 ? a : b;
+      const t2 = t1 === a ? b : a;
+      dayMatches.push({ team1Id: t1, team2Id: t2 });
+    }
+    leg1.push(dayMatches);
+    const fixed = rot[0];
+    const rest = rot.slice(1);
+    rest.unshift(rest.pop());
+    rot.splice(0, rot.length, fixed, ...rest);
+  }
+
+  if (!isTwoLegged) return leg1;
+  const leg2 = leg1.map(ms => ms.map(m => ({ team1Id: m.team2Id, team2Id: m.team1Id })));
+  return [...leg1, ...leg2];
+}
 
 function formatHMS(sec) {
   const s = Math.max(0, Math.floor(sec));
@@ -144,15 +207,14 @@ function calc(matches) {
   return Object.values(rows).sort((a, b) => b.pts - a.pts || (b.gf - b.ga) - (a.gf - a.ga) || b.gf - a.gf);
 }
 
-// النقر على اسم الفرقة يفتح بروفايل الفرقة مباشرة دون فتح بطاقة المباراة
-const matchCard = m => `<div class="card match" data-open-match="${m.id}">
+const matchCard = m => `<a class="card match" href="#m/${m.id}">
   <small>${esc(leagueTitle())} | ${esc(label(m.group))}${m.round ? " | " + esc(roundText(m.round)) : ""} | ${dateOf(m)} ${esc(m.time || "")}</small>
-  <button type="button" class="team-trigger" data-open-team="${m.team1Id}">${img(team(m.team1Id).logo)}<span>${esc(team(m.team1Id).name)}</span></button>
+  <div>${img(team(m.team1Id).logo)}<div>${esc(team(m.team1Id).name)}</div></div>
   <div class="score">${played(m) ? `${esc(m.score1)} - ${esc(m.score2)}` : (esc(m.time) || "ضد")}</div>
-  <button type="button" class="team-trigger" data-open-team="${m.team2Id}">${img(team(m.team2Id).logo)}<span>${esc(team(m.team2Id).name)}</span></button>
+  <div>${img(team(m.team2Id).logo)}<div>${esc(team(m.team2Id).name)}</div></div>
   <small class="clock-pill" data-clock-match="${m.id}">${esc(getMatchClockLabel(m))}</small>
   ${m.pen1 ? `<small>ركلات الترجيح ${esc(m.pen1)} - ${esc(m.pen2)}</small>` : ""}
-</div>`;
+</a>`;
 
 const list = a => sorted(a).map(matchCard).join("") || `<p class="card center">مفيش ماتشات</p>`;
 
@@ -285,7 +347,6 @@ function renderMatchSubTabs(m) {
     </form>`;
 }
 
-// عرض ترتيب الدوري كاملاً مع تمييز الفرقة المفتوحة بلون واضح
 function renderFullStandings(highlightTeamId = "") {
   const groupsHtml = groupNames().map(g => {
     const rows = table(g);
@@ -317,7 +378,6 @@ function renderFullStandings(highlightTeamId = "") {
   return groupsHtml + koHtml;
 }
 
-// تبويبات بروفايل النادي: المباريات -> الترتيب -> اللاعبون -> المعلومات -> الإحصائيات
 function renderTeamProfileTab(id, t, ms, r) {
   if (teamTab === 0) {
     const upcoming = ms.filter(m => !played(m));
@@ -500,12 +560,61 @@ function teamSelect(selectedVal, usedIds, attrs) {
 function renderFormatBuilder() {
   const fmt = format();
   const allUsed = new Set();
+  const pickedCount = (draft[fmt] || []).filter(Boolean).length;
+  const perRound = Math.floor(pickedCount / 2);
+  const perTeam = pickedCount > 1 ? (pickedCount - 1) * (twoLegged ? 2 : 1) : 0;
+
+  const controls = `<div class="card" style="background:var(--bg)">
+    <h3>اختيار الفرق والماتشات والجولات</h3>
+    <div class="row" style="flex-wrap:wrap">
+      <button type="button" id="pickRandomTeams">اختيار الفرق عشوائي</button>
+      <button type="button" id="clearSelectedTeams">تفريغ الفرق</button>
+      <button type="button" id="toggleTwoLegged" class="${twoLegged ? "on" : ""}">ذهاب وإياب: ${twoLegged ? "مفعل" : "معطل"}</button>
+    </div>
+    <p class="help">الفرق المختارة: <b>${pickedCount}</b> • ماتشات كل فريق: <b>${perTeam}</b> • ماتشات الجولة: <b>${perRound}</b> (ماتش واحد لكل فريق في اليوم)</p>
+    <div class="row">
+      <label style="flex:1">تنظيم الجولات
+        <select id="autoRoundsSel">
+          <option value="true" ${autoRounds ? "selected" : ""}>تلقائي (ماتش واحد لكل فريق في اليوم)</option>
+          <option value="false" ${!autoRounds ? "selected" : ""}>يدوي (اختيار ماتشات الجولة يدويًا)</option>
+        </select>
+      </label>
+    </div>
+    <div class="row">
+      <label style="flex:1">تاريخ أول جولة<input id="rStartDate" type="date" value="${esc(roundStartDate)}"></label>
+      <label style="flex:1">ساعة أول ماتش<input id="rStartTime" type="time" value="${esc(roundStartTime)}"></label>
+      <label style="flex:1">الفرق بين الماتشات (دقيقة)<input id="rStepMin" type="number" min="0" value="${esc(roundStepMin)}"></label>
+    </div>
+  </div>`;
+
+  const manualBox = `<div class="card" style="background:var(--bg)">
+    <h3>ماتش يدوي (فرقة ضد فرقة)</h3>
+    <div class="row">
+      <label style="flex:1">المجموعة أو الدور
+        <select id="mmGroup">${[...groupNames(), ...(fmt === "league" ? [] : KO)].map(g => `<option ${g === manualGroup ? "selected" : ""}>${esc(g)}</option>`).join("")}</select>
+      </label>
+      <label style="flex:1">الجولة<input id="mmRound" type="number" min="1" value="${esc(manualRound)}"></label>
+    </div>
+    <div class="row">
+      <label style="flex:1">الفريق الأول
+        <select id="mmT1"><option value="">-- اختار فريق --</option>${data.teams.map(t => `<option value="${t.id}" ${t.id === manualT1 ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
+      </label>
+      <label style="flex:1">الفريق التاني
+        <select id="mmT2"><option value="">-- اختار فريق --</option>${data.teams.map(t => `<option value="${t.id}" ${t.id === manualT2 ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
+      </label>
+    </div>
+    <div class="row">
+      <label style="flex:1">التاريخ<input id="mmDate" type="date" value="${esc(manualDate)}"></label>
+      <label style="flex:1">الساعة<input id="mmTime" type="time" value="${esc(manualTime)}"></label>
+    </div>
+    <button type="button" id="addManualMatch">إضافة الماتش اليدوي</button>
+  </div>`;
 
   if (fmt === "g4" || fmt === "g8") {
     const groups = fmt === "g4" ? [..."ABCD"] : [..."ABCDEFGH"];
     return `<div class="card">
       <h3>تظبيط ${FORMATS[fmt]}</h3>
-      <p class="help">اختار فرق كل مجموعة، وبعدين هنولّد كل الماتشات عشان توزعها على الجولات براحتك.</p>
+      ${controls}
       ${groups.map(g => {
         const slots = draft[fmt][g] || ["", "", "", ""];
         return `<div class="card" style="background:var(--bg)">
@@ -519,7 +628,8 @@ function renderFormatBuilder() {
           </div>
         </div>`;
       }).join("")}
-      <button id="genMatches" style="background:var(--main);color:var(--bg);font-weight:700">توليد ماتشات المجموعات</button>
+      <button id="genMatches">توليد ماتشات المجموعات</button>
+      ${manualBox}
     </div>`;
   }
 
@@ -527,7 +637,7 @@ function renderFormatBuilder() {
     const listArr = draft[fmt];
     return `<div class="card">
       <h3>تظبيط ${FORMATS[fmt]}</h3>
-      <p class="help">حدد الفرق المشاركة (كل فريق هيلاعب باقي الفرق المختارة).</p>
+      ${controls}
       <div style="display:grid;gap:6px;margin:8px 0">
         ${listArr.map((val, idx) => {
           const sel = teamSelect(val, allUsed, `data-slot="${fmt}|main|${idx}"`);
@@ -535,19 +645,20 @@ function renderFormatBuilder() {
           return `<label style="font-size:.85rem">فريق ${idx + 1}${sel}</label>`;
         }).join("")}
       </div>
-      <div class="row">
+      <div class="row" style="flex-wrap:wrap">
         <button type="button" data-addslot="${fmt}">+ إضافة خانة فريق</button>
-        <button id="genMatches" style="background:var(--main);color:var(--bg);font-weight:700">توليد ماتشات الدوري</button>
+        <button type="button" data-fillall="${fmt}">إضافة كل الفرق (${data.teams.length})</button>
+        <button id="genMatches">توليد ماتشات الدوري</button>
       </div>
+      ${manualBox}
     </div>`;
   }
 
   return `<div class="card">
     <h3>تظبيط ${FORMATS.ko}</h3>
+    ${controls}
     <label>الدور الإقصائي
-      <select id="koRound">
-        ${KO.map(r => `<option ${r === draft.ko.round ? "selected" : ""}>${r}</option>`).join("")}
-      </select>
+      <select id="koRound">${KO.map(r => `<option ${r === draft.ko.round ? "selected" : ""}>${r}</option>`).join("")}</select>
     </label>
     <div style="display:grid;gap:8px;margin:8px 0">
       ${draft.ko.pairs.map((pair, pIdx) => {
@@ -563,68 +674,160 @@ function renderFormatBuilder() {
     </div>
     <div class="row">
       <button type="button" data-addslot="ko">+ إضافة مواجهة</button>
-      <button id="genMatches" style="background:var(--main);color:var(--bg);font-weight:700">توليد مواجهات الإقصائيات</button>
+      <button id="genMatches">توليد مواجهات الإقصائيات</button>
     </div>
+    ${manualBox}
   </div>`;
+}
+
+function pickRandomTeams() {
+  const fmt = format();
+  const pool = shuffle(data.teams.map(t => t.id));
+  if (!pool.length) return alert("مفيش فرق مرفوعة الأول");
+  if (fmt === "g4" || fmt === "g8") {
+    const groups = fmt === "g4" ? [..."ABCD"] : [..."ABCDEFGH"];
+    let c = 0;
+    for (const g of groups) draft[fmt][g] = [0, 1, 2, 3].map(() => pool[c++] || "");
+  } else if (fmt === "league" || fmt === "ucl") {
+    draft[fmt] = pool.slice(0, Math.min(pool.length, Math.max(2, draft[fmt].length)));
+  } else {
+    const pairsCount = Math.max(1, Math.min(Math.floor(pool.length / 2), draft.ko.pairs.length));
+    draft.ko.pairs = Array.from({ length: pairsCount }, (_, i) => [pool[i * 2] || "", pool[i * 2 + 1] || ""]);
+  }
+  render();
+}
+
+function clearSelectedTeams() {
+  const fmt = format();
+  if (fmt === "g4" || fmt === "g8") {
+    for (const g of (fmt === "g4" ? [..."ABCD"] : [..."ABCDEFGH"])) draft[fmt][g] = ["", "", "", ""];
+  } else if (fmt === "league" || fmt === "ucl") {
+    draft[fmt] = draft[fmt].map(() => "");
+  } else {
+    draft.ko.pairs = draft.ko.pairs.map(() => ["", ""]);
+  }
+  render();
 }
 
 async function generateMatchesForFormat() {
   const fmt = format();
-  const todayStr = day(new Date());
   const batch = writeBatch(db);
   let count = 0;
 
-  const pushMatch = (group, team1Id, team2Id) => {
+  const pushMatch = (group, team1Id, team2Id, rNum, mDate, mTime) => {
     const ref = doc(collection(db, "matches"));
     batch.set(ref, {
-      group,
-      team1Id,
-      team2Id,
-      date: todayStr,
-      time: "",
-      round: "",
-      referee: "",
-      score1: null,
-      score2: null,
-      pen1: "",
-      pen2: "",
-      isLive: false,
-      liveBaseSec: 0,
-      liveStartedAt: 0,
-      events: [],
-      createdAt: serverTimestamp()
+      group, team1Id, team2Id,
+      date: mDate, time: mTime, round: rNum,
+      referee: "", score1: null, score2: null, pen1: "", pen2: "",
+      isLive: false, liveBaseSec: 0, liveStartedAt: 0,
+      events: [], createdAt: serverTimestamp()
     });
     count++;
   };
 
   if (fmt === "g4" || fmt === "g8") {
     const groups = fmt === "g4" ? [..."ABCD"] : [..."ABCDEFGH"];
+    let rOffset = 0;
     for (const g of groups) {
-      const teamsInG = (draft[fmt][g] || []).filter(Boolean);
-      for (let i = 0; i < teamsInG.length; i++) {
-        for (let j = i + 1; j < teamsInG.length; j++) {
-          pushMatch(g, teamsInG[i], teamsInG[j]);
-        }
-      }
+      const ids = (draft[fmt][g] || []).filter(Boolean);
+      const rounds = roundRobin(ids, twoLegged);
+      rounds.forEach((ms, rIdx) => {
+        const rNum = autoRounds ? String(rOffset + rIdx + 1) : "";
+        const mDate = autoRounds ? addDays(roundStartDate, rOffset + rIdx) : roundStartDate;
+        ms.forEach((pair, mIdx) => {
+          const mTime = autoRounds && roundStartTime ? addMin(roundStartTime, mIdx * roundStepMin) : "";
+          pushMatch(g, pair.team1Id, pair.team2Id, rNum, mDate, mTime);
+        });
+      });
+      if (autoRounds) rOffset += rounds.length;
     }
   } else if (fmt === "league" || fmt === "ucl") {
     const grpLabel = fmt === "league" ? "الدوري" : "مرحلة الدوري";
-    const teamsInL = draft[fmt].filter(Boolean);
-    for (let i = 0; i < teamsInL.length; i++) {
-      for (let j = i + 1; j < teamsInL.length; j++) {
-        pushMatch(grpLabel, teamsInL[i], teamsInL[j]);
-      }
-    }
+    const ids = draft[fmt].filter(Boolean);
+    const rounds = roundRobin(ids, twoLegged);
+    rounds.forEach((ms, rIdx) => {
+      const rNum = autoRounds ? String(rIdx + 1) : "";
+      const mDate = autoRounds ? addDays(roundStartDate, rIdx) : roundStartDate;
+      ms.forEach((pair, mIdx) => {
+        const mTime = autoRounds && roundStartTime ? addMin(roundStartTime, mIdx * roundStepMin) : "";
+        pushMatch(grpLabel, pair.team1Id, pair.team2Id, rNum, mDate, mTime);
+      });
+    });
   } else if (fmt === "ko") {
+    let idx = 0;
     for (const [t1, t2] of draft.ko.pairs) {
-      if (t1 && t2 && t1 !== t2) pushMatch(draft.ko.round, t1, t2);
+      if (!t1 || !t2 || t1 === t2) continue;
+      const mTime = autoRounds && roundStartTime ? addMin(roundStartTime, idx * roundStepMin) : "";
+      pushMatch(draft.ko.round, t1, t2, autoRounds ? "1" : "", roundStartDate, mTime);
+      if (twoLegged) {
+        pushMatch(draft.ko.round, t2, t1, autoRounds ? "2" : "", addDays(roundStartDate, 1), mTime);
+      }
+      idx++;
     }
   }
 
   if (!count) return alert("اختار فريقين على الأقل الأول لتوليد الماتشات");
   await batch.commit();
-  alert(`تم توليد ${count} ماتش! روح دلوقتي على "تنظيم الجولات" عشان تختار ماتشات كل جولة.`);
-  location.hash = "admin/rounds";
+  alert(`تم توليد ${count} ماتش${twoLegged ? " (ذهاب وإياب)" : ""}!`);
+  location.hash = autoRounds ? "admin/matches" : "admin/rounds";
+}
+
+async function addManualMatch() {
+  if (!manualT1 || !manualT2) return alert("اختار الفريق الأول والفريق التاني");
+  if (manualT1 === manualT2) return alert("اختار فريقين مختلفين");
+  const grp = manualGroup || (format() === "league" ? "الدوري" : groupNames()[0]);
+  await addDoc(collection(db, "matches"), {
+    group: grp, team1Id: manualT1, team2Id: manualT2,
+    date: manualDate || day(new Date()), time: manualTime || "", round: manualRound ? String(manualRound) : "",
+    referee: "", score1: null, score2: null, pen1: "", pen2: "",
+    isLive: false, liveBaseSec: 0, liveStartedAt: 0, events: [], createdAt: serverTimestamp()
+  });
+  if (twoLegged) {
+    await addDoc(collection(db, "matches"), {
+      group: grp, team1Id: manualT2, team2Id: manualT1,
+      date: addDays(manualDate || day(new Date()), 1), time: manualTime || "", round: manualRound ? String(+manualRound + 1) : "",
+      referee: "", score1: null, score2: null, pen1: "", pen2: "",
+      isLive: false, liveBaseSec: 0, liveStartedAt: 0, events: [], createdAt: serverTimestamp()
+    });
+  }
+  alert("تم إضافة الماتش بنجاح");
+  render();
+}
+
+async function autoDistributeRounds() {
+  const unassigned = data.matches.filter(m => !m.round || isNaN(+m.round));
+  if (!unassigned.length) return alert("مفيش ماتشات محتاجة تتوزع على جولات");
+  const existing = [...new Set(data.matches.map(m => +m.round).filter(n => !isNaN(n) && n > 0))];
+  const startR = existing.length ? Math.max(...existing) + 1 : 1;
+  let curR = startR;
+  const rem = [...unassigned];
+  const batch = writeBatch(db);
+  let done = 0;
+
+  while (rem.length) {
+    const used = new Set();
+    const dStr = addDays(roundDraft.date || day(new Date()), curR - startR);
+    let slot = 0;
+    for (let i = rem.length - 1; i >= 0; i--) {
+      const m = rem[i];
+      if (used.has(m.team1Id) || used.has(m.team2Id)) continue;
+      used.add(m.team1Id);
+      used.add(m.team2Id);
+      batch.update(doc(db, "matches", m.id), {
+        round: String(curR),
+        date: dStr,
+        time: addMin(roundStartTime || "21:00", slot * (roundStepMin || 60))
+      });
+      slot++;
+      done++;
+      rem.splice(i, 1);
+    }
+    curR++;
+  }
+  await batch.commit();
+  alert(`تم توزيع ${done} ماتش على الجولات تلقائيًا!`);
+  render();
 }
 
 function renderRoundBuilder() {
@@ -643,9 +846,12 @@ function renderRoundBuilder() {
 
   return `${backToAdmin()}
     <h2>تنظيم الجولات</h2>
-    <p class="help">اختار رقم الجولة وتاريخها، وحدد ماتشات اليوم. أي ماتش تختاره بيختفي من القائمة اللي بعدها، وأي فريق عنده ماتش في الجولة دي مش هيظهر تاني.</p>
+    <p class="help">اختار توزيع الجولات تلقائيًا أو حدد ماتشات الجولة يدويًا عشان كل فريق يلعب ماتش واحد بس في اليوم.</p>
 
     <div class="card">
+      <div class="row">
+        <button type="button" id="autoDistributeRounds">توزيع الجولات تلقائيًا (${unassigned.length})</button>
+      </div>
       <div class="row">
         <label style="flex:1">رقم الجولة
           <input id="rDraftNum" type="number" min="1" value="${esc(roundDraft.roundNum)}">
@@ -681,7 +887,7 @@ function renderRoundBuilder() {
 
       <div class="row">
         <button type="button" id="addRoundSlot">+ خانة ماتش إضافية</button>
-        <button type="button" id="saveRound" style="background:var(--main);color:var(--bg);font-weight:700">حفظ الجولة ${esc(roundDraft.roundNum)}</button>
+        <button type="button" id="saveRound">حفظ الجولة ${esc(roundDraft.roundNum)}</button>
       </div>
     </div>
 
@@ -707,9 +913,7 @@ async function saveRoundSlots() {
   await batch.commit();
   alert(`تم حفظ ${validSlots.length} ماتش في الجولة ${roundDraft.roundNum} بتاريخ ${roundDraft.date}!`);
   roundDraft.roundNum = String((+roundDraft.roundNum || 1) + 1);
-  const nextD = new Date(roundDraft.date);
-  nextD.setDate(nextD.getDate() + 1);
-  roundDraft.date = day(nextD);
+  roundDraft.date = addDays(roundDraft.date, 1);
   roundDraft.slots = roundDraft.slots.map(s => ({ matchId: "", time: s.time }));
   render();
 }
@@ -1081,7 +1285,7 @@ const pages = {
 
     if (sub === "system") {
       return `${backToAdmin()}
-        <h2>نظام البطولة وتوليد الماتشات</h2>
+        <h2>تنظيم الدوريات وتوليد الماتشات</h2>
         <label class="card">اختار نظام البطولة
           <select id="format">
             ${Object.entries(FORMATS).map(([k, v]) => `<option value="${k}" ${k === format() ? "selected" : ""}>${v}</option>`).join("")}
@@ -1149,7 +1353,7 @@ const pages = {
       <h3>إعدادات البطولة المنفصلة</h3>
       <p class="help">اختار القسم اللي عايز تظبطه في صفحة مستقلة:</p>
       <div style="display:grid;gap:8px;margin-top:10px">
-        <a class="btn mini-card" style="margin:0" href="#admin/system">نظام البطولة وتوليد الماتشات (${esc(FORMATS[format()])})</a>
+        <a class="btn mini-card" style="margin:0" href="#admin/system">تنظيم الدوريات وتوليد الماتشات (${esc(FORMATS[format()])})</a>
         <a class="btn mini-card" style="margin:0" href="#admin/rounds">تنظيم الجولات</a>
         <a class="btn mini-card" style="margin:0" href="#admin/teams">الفرق (${data.teams.length})</a>
         <a class="btn mini-card" style="margin:0" href="#admin/players">اللعيبة (${data.players.length})</a>
@@ -1163,7 +1367,6 @@ const pages = {
 const infoForm = (col, item, id, fields) => `<form id="info" data-path="${col}/${id}" class="card"><h3>تعديل البيانات</h3>
   ${fields.map(([k, title]) => `<label>${title}<input name="${k}" value="${esc(item[k] ?? "")}"></label>`).join("")}<button>حفظ</button></form>`;
 
-// تسجيل حدث في الماتش: عنوان مع سهم نازل لتحت على الشمال يفتح ويقفل في نفس الصفحة
 function goalForm(m) {
   const squad = data.players.filter(p => [m.team1Id, m.team2Id].includes(p.teamId));
   const bodyContent = !squad.length
@@ -1355,23 +1558,6 @@ document.addEventListener("input", e => {
 document.addEventListener("click", async e => {
   if (e.target.closest('a[href="#"]')) offset = 0;
 
-  // الضغط على اسم/لوجو الفرقة يفتح البروفايل مباشرة دون فتح صفحة الماتش
-  const teamBtn = e.target.closest("[data-open-team]");
-  if (teamBtn) {
-    e.stopPropagation();
-    const tid = teamBtn.dataset.openTeam;
-    if (tid) location.hash = `t/${tid}`;
-    return;
-  }
-
-  // الضغط على باقي كارت الماتش يفتح صفحة الماتش
-  const matchBox = e.target.closest("[data-open-match]");
-  if (matchBox && !e.target.closest("a, button, input, select")) {
-    const mid = matchBox.dataset.openMatch;
-    if (mid) location.hash = `m/${mid}`;
-    return;
-  }
-
   const b = e.target.closest("button");
   if (!b) return;
   if (b.id === "toggleEventForm") {
@@ -1382,6 +1568,20 @@ document.addEventListener("click", async e => {
 
   const d = b.dataset;
   try {
+    if (b.id === "toggleTwoLegged") { twoLegged = !twoLegged; render(); return; }
+    if (b.id === "pickRandomTeams") { pickRandomTeams(); return; }
+    if (b.id === "clearSelectedTeams") { clearSelectedTeams(); return; }
+    if (d.fillall) { draft[d.fillall] = data.teams.map(t => t.id); render(); return; }
+    if (b.id === "addManualMatch") {
+      b.disabled = true;
+      try { await addManualMatch(); } finally { b.disabled = false; }
+      return;
+    }
+    if (b.id === "autoDistributeRounds") {
+      b.disabled = true;
+      try { await autoDistributeRounds(); } finally { b.disabled = false; }
+      return;
+    }
     if (d.mtab) { matchTab = d.mtab; render(); return; }
     if (d.ssub) { scorerSubTab = d.ssub; render(); return; }
     if (d.cfilter) { clubFixturesFilter = d.cfilter; render(); return; }
@@ -1486,6 +1686,16 @@ document.addEventListener("change", async e => {
     finally { el.value = ""; }
     return;
   }
+  if (el.id === "autoRoundsSel") { autoRounds = el.value === "true"; render(); return; }
+  if (el.id === "rStartDate") { roundStartDate = el.value; return; }
+  if (el.id === "rStartTime") { roundStartTime = el.value; return; }
+  if (el.id === "rStepMin") { roundStepMin = +el.value || 0; render(); return; }
+  if (el.id === "mmGroup") { manualGroup = el.value; return; }
+  if (el.id === "mmRound") { manualRound = el.value; return; }
+  if (el.id === "mmT1") { manualT1 = el.value; return; }
+  if (el.id === "mmT2") { manualT2 = el.value; return; }
+  if (el.id === "mmDate") { manualDate = el.value; return; }
+  if (el.id === "mmTime") { manualTime = el.value; return; }
   if (el.id === "topCal") { setDateByString(el.value); return; }
   if (el.id === "format") {
     try { await setDoc(doc(db, "settings", "main"), { format: el.value }, { merge: true }); el.blur(); render(); }
