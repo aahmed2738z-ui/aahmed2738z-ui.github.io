@@ -20,8 +20,11 @@ let playerMode = "add", playerSearch = "", editPlayerId = "";
 let teamMode = "add", teamSearch = "", editTeamId = "";
 let eventFormOpen = false;
 
+let activeLeagueId = "main";
+let newTournamentName = "";
 let twoLegged = false;
 let autoRounds = true;
+const UCL_MATCHES_PER_TEAM = 8;
 let roundStartDate = new Date().toLocaleDateString("en-CA");
 let roundStartTime = "21:00";
 let roundStepMin = 60;
@@ -49,19 +52,38 @@ const FORMATS = {
   g4: "4 مجموعات (4 فرق لكل مجموعة)",
   g8: "8 مجموعات (كأس العالم)",
   league: "دوري كامل (الكل ضد الكل)",
-  ucl: "نظام الدوري الموحد (دوري الأبطال)",
+  ucl: "نظام الدوري الموحد (دوري الأبطال - 8 ماتشات لكل فريق)",
   ko: "إقصائيات مباشرة (خروج المغلوب)"
 };
 
-const format = () => data.settings.find(x => x.id === "main")?.format || "g4";
-const leagueTitle = () => data.settings.find(x => x.id === "main")?.title || "دورة رمضان";
+function getAllTournaments() {
+  return data.settings;
+}
+function currentLeagueDoc() {
+  return data.settings.find(x => x.id === activeLeagueId) || data.settings[0] || { id: "main", title: "دورة جديدة", format: "g4" };
+}
+function curLeagueKey() {
+  return currentLeagueDoc()?.id || "main";
+}
+function belongsToActiveLeague(item) {
+  const lid = curLeagueKey();
+  if (!item.leagueId) return lid === "main";
+  return item.leagueId === lid;
+}
+const leagueTeams = () => data.teams.filter(belongsToActiveLeague);
+const leaguePlayers = () => data.players.filter(belongsToActiveLeague);
+const leagueMatches = () => data.matches.filter(belongsToActiveLeague);
+const leagueNews = () => data.news.filter(belongsToActiveLeague);
+
+const format = () => currentLeagueDoc()?.format || "g4";
+const leagueTitle = () => currentLeagueDoc()?.title || "دورة جديدة";
 const groupNames = () => ({ g4: [..."ABCD"], g8: [..."ABCDEFGH"], league: ["الدوري"], ucl: ["مرحلة الدوري"], ko: KO })[format()] || ["الدوري"];
 const label = g => g?.length === 1 ? "مجموعة " + g : g;
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const img = (src, cls = "") => src ? `<img class="${cls}" src="${esc(src)}" alt="">` : "";
-const team = id => data.teams.find(t => t.id === id) || { name: "فريق محذوف" };
-const player = id => data.players.find(p => p.id === id);
+const team = id => leagueTeams().find(t => t.id === id) || data.teams.find(t => t.id === id) || { name: "فريق محذوف" };
+const player = id => leaguePlayers().find(p => p.id === id) || data.players.find(p => p.id === id);
 const day = d => d.toLocaleDateString("en-CA");
 const dateOf = m => m.date || (m.createdAt ? day(m.createdAt.toDate?.() || new Date(m.createdAt)) : "");
 const played = m => [m.score1, m.score2].every(v => v !== null && v !== undefined && v !== "");
@@ -130,6 +152,77 @@ function roundRobin(teamIds, isTwoLegged = false) {
   return [...leg1, ...leg2];
 }
 
+function uclSwissSchedule(teamIds, matchesPerTeam = UCL_MATCHES_PER_TEAM, isTwoLegged = false) {
+  const ids = [...new Set(teamIds.filter(Boolean))];
+  if (ids.length < 2) return [];
+  const cap = Math.max(1, Math.min(matchesPerTeam, ids.length - 1));
+  const counts = Object.fromEntries(ids.map(id => [id, 0]));
+  const playedPairs = new Set();
+  const pairs = [];
+
+  const pairKey = (a, b) => [a, b].sort().join("__");
+
+  // تمريرة أولى لضمان وصول كل فريق لأقرب حد ممكن من الماتشات المطلوبة (مثلاً 8 ماتشات)
+  for (let pass = 0; pass < cap; pass++) {
+    for (let i = 0; i < ids.length; i++) {
+      const a = ids[i];
+      if (counts[a] >= cap) continue;
+
+      const candidates = ids
+        .filter(b => b !== a && counts[b] < cap && !playedPairs.has(pairKey(a, b)))
+        .sort((x, y) => counts[x] - counts[y]);
+
+      if (candidates.length) {
+        const b = candidates[0];
+        playedPairs.add(pairKey(a, b));
+        counts[a]++;
+        counts[b]++;
+        pairs.push(pairs.length % 2 === 0 ? { team1Id: a, team2Id: b } : { team1Id: b, team2Id: a });
+      }
+    }
+  }
+
+  // تمريرة ثانية لأي فريق لسه ناقصه ماتشات بعدد فردي من الفرق
+  for (let i = 0; i < ids.length; i++) {
+    const a = ids[i];
+    while (counts[a] < cap) {
+      const fallback = ids
+        .filter(b => b !== a && !playedPairs.has(pairKey(a, b)))
+        .sort((x, y) => counts[x] - counts[y]);
+      if (!fallback.length) break;
+      const b = fallback[0];
+      playedPairs.add(pairKey(a, b));
+      counts[a]++;
+      counts[b]++;
+      pairs.push({ team1Id: a, team2Id: b });
+    }
+  }
+
+  // تقسيم المواجهات إلى جولات بحيث لا يلعب نفس الفريق مرتين في نفس الجولة
+  const rounds = [];
+  const rem = [...pairs];
+  while (rem.length) {
+    const roundMs = [];
+    const busy = new Set();
+    for (let i = rem.length - 1; i >= 0; i--) {
+      const m = rem[i];
+      if (busy.has(m.team1Id) || busy.has(m.team2Id)) continue;
+      busy.add(m.team1Id);
+      busy.add(m.team2Id);
+      roundMs.push(m);
+      rem.splice(i, 1);
+    }
+    if (!roundMs.length) {
+      roundMs.push(rem.shift());
+    }
+    rounds.push(roundMs);
+  }
+
+  if (!isTwoLegged) return rounds;
+  const returnRounds = rounds.map(ms => ms.map(m => ({ team1Id: m.team2Id, team2Id: m.team1Id })));
+  return [...rounds, ...returnRounds];
+}
+
 function formatHMS(sec) {
   const s = Math.max(0, Math.floor(sec));
   const h = String(Math.floor(s / 3600)).padStart(2, "0");
@@ -179,20 +272,22 @@ function saveFanPred(matchId, winner, s1, s2) {
 
 function stats(pid) {
   const pObj = player(pid) || {};
-  const ev = data.matches.flatMap(m => m.events || []);
+  const ms = leagueMatches();
+  const ts = leagueTeams();
+  const ev = ms.flatMap(m => m.events || []);
   const goals = ev.filter(e => isGoalEvent(e) && e.playerId === pid).length + (+pObj.bonusGoals || 0);
   const assists = ev.filter(e => isGoalEvent(e) && e.assistId === pid).length + (+pObj.bonusAssists || 0);
   const yellows = ev.filter(e => e.type === "yellow" && e.playerId === pid).length + (+pObj.bonusYellows || 0);
   const reds = ev.filter(e => e.type === "red" && e.playerId === pid).length + (+pObj.bonusReds || 0);
-  const appearances = data.matches.filter(m =>
+  const appearances = ms.filter(m =>
     (m.events || []).some(e => e.playerId === pid || e.assistId === pid) ||
-    data.teams.find(t => t.id === pObj.teamId) && played(m) && [m.team1Id, m.team2Id].includes(pObj.teamId)
+    ts.find(t => t.id === pObj.teamId) && played(m) && [m.team1Id, m.team2Id].includes(pObj.teamId)
   ).length + (+pObj.bonusApps || 0);
   const motm = +pObj.motm || 0;
   return { goals, assists, yellows, reds, appearances, motm, contrib: goals + assists, points: goals * 3 + assists };
 }
 
-const table = group => calc(data.matches.filter(m => m.group === group));
+const table = group => calc(leagueMatches().filter(m => m.group === group));
 function calc(matches) {
   const rows = {};
   matches.forEach(m => {
@@ -295,8 +390,9 @@ function renderMatchSubTabs(m) {
   }
 
   if (matchTab === "scorers") {
-    const matchPlayers = data.players.filter(p => [m.team1Id, m.team2Id].includes(p.teamId));
-    const listPool = matchPlayers.length ? matchPlayers : data.players;
+    const ps = leaguePlayers();
+    const matchPlayers = ps.filter(p => [m.team1Id, m.team2Id].includes(p.teamId));
+    const listPool = matchPlayers.length ? matchPlayers : ps;
     const ranked = listPool
       .map(p => ({ p, ...stats(p.id) }))
       .filter(x => scorerSubTab === "scorers" ? x.goals > 0 : x.assists > 0)
@@ -348,6 +444,7 @@ function renderMatchSubTabs(m) {
 }
 
 function renderFullStandings(highlightTeamId = "") {
+  const msAll = leagueMatches();
   const groupsHtml = groupNames().map(g => {
     const rows = table(g);
     const hasHighlight = highlightTeamId && rows.some(r => r.id === highlightTeamId);
@@ -371,7 +468,7 @@ function renderFullStandings(highlightTeamId = "") {
   }).join("");
 
   const koHtml = format() === "league" ? "" : KO.map(k => {
-    const ms = data.matches.filter(m => m.group === k);
+    const ms = msAll.filter(m => m.group === k);
     return ms.length ? `<h3>${k}</h3>${list(ms)}` : "";
   }).join("");
 
@@ -379,6 +476,7 @@ function renderFullStandings(highlightTeamId = "") {
 }
 
 function renderTeamProfileTab(id, t, ms, r) {
+  const ps = leaguePlayers();
   if (teamTab === 0) {
     const upcoming = ms.filter(m => !played(m));
     const finished = ms.filter(m => played(m));
@@ -397,7 +495,7 @@ function renderTeamProfileTab(id, t, ms, r) {
   }
 
   if (teamTab === 2) {
-    const squad = data.players.filter(p => p.teamId === id);
+    const squad = ps.filter(p => p.teamId === id);
     const forwards = squad.filter(p => (p.position || "").includes("هجوم") || (p.position || "").includes("مهاجم"));
     const mids = squad.filter(p => (p.position || "").includes("وسط"));
     const others = squad.filter(p => !forwards.includes(p) && !mids.includes(p));
@@ -430,7 +528,7 @@ function renderTeamProfileTab(id, t, ms, r) {
   }
 
   if (teamTab === 3) {
-    const squadCount = data.players.filter(p => p.teamId === id).length;
+    const squadCount = ps.filter(p => p.teamId === id).length;
     return `
       <div class="mini-card">
         <div class="help">النادي</div>
@@ -452,7 +550,7 @@ function renderTeamProfileTab(id, t, ms, r) {
   }
 
   let yellowCards = 0, redCards = 0, goalsScored = 0, assistsCount = 0;
-  data.matches.forEach(m => {
+  ms.forEach(m => {
     (m.events || []).forEach(ev => {
       if (ev.teamId !== id) return;
       if (!ev.type || ev.type === "goal") {
@@ -496,14 +594,15 @@ async function importDataFromJsonFile(file) {
     return;
   }
 
-  if (!confirm(`سيتم استيراد ${teamsArr.length} فريق و ${playersArr.length} لاعب إلى قاعدة البيانات. متأكد؟`)) {
+  if (!confirm(`سيتم استيراد ${teamsArr.length} فريق و ${playersArr.length} لاعب إلى الدورة الحالية (${leagueTitle()}). متأكد؟`)) {
     return;
   }
 
+  const lid = curLeagueKey();
   const batch = writeBatch(db);
   const nameToTeamId = new Map();
 
-  for (const existing of data.teams) {
+  for (const existing of leagueTeams()) {
     if (existing.name) nameToTeamId.set(existing.name.trim(), existing.id);
   }
 
@@ -513,6 +612,7 @@ async function importDataFromJsonFile(file) {
     if (nameToTeamId.has(cleanName)) continue;
     const ref = doc(collection(db, "teams"));
     batch.set(ref, {
+      leagueId: lid,
       name: cleanName,
       logo: t.logo || "",
       coach: t.coach || "",
@@ -530,6 +630,7 @@ async function importDataFromJsonFile(file) {
     if (!resolvedTeamId) continue;
     const pref = doc(collection(db, "players"));
     batch.set(pref, {
+      leagueId: lid,
       name: cleanPName,
       teamId: resolvedTeamId,
       position: p.position || "وسط",
@@ -550,7 +651,8 @@ async function importDataFromJsonFile(file) {
 }
 
 function teamSelect(selectedVal, usedIds, attrs) {
-  const available = data.teams.filter(t => t.id === selectedVal || !usedIds.has(t.id));
+  const ts = leagueTeams();
+  const available = ts.filter(t => t.id === selectedVal || !usedIds.has(t.id));
   return `<select ${attrs}>
     <option value="">-- اختار فريق --</option>
     ${available.map(t => `<option value="${t.id}" ${t.id === selectedVal ? "selected" : ""}>${esc(t.name)}</option>`).join("")}
@@ -559,10 +661,19 @@ function teamSelect(selectedVal, usedIds, attrs) {
 
 function renderFormatBuilder() {
   const fmt = format();
+  const ts = leagueTeams();
   const allUsed = new Set();
-  const pickedCount = (draft[fmt] || []).filter(Boolean).length;
-  const perRound = Math.floor(pickedCount / 2);
-  const perTeam = pickedCount > 1 ? (pickedCount - 1) * (twoLegged ? 2 : 1) : 0;
+  const pickedList = (fmt === "g4" || fmt === "g8")
+    ? Object.values(draft[fmt] || {}).flat().filter(Boolean)
+    : fmt === "ko"
+      ? (draft.ko?.pairs || []).flat().filter(Boolean)
+      : (Array.isArray(draft[fmt]) ? draft[fmt] : []).filter(Boolean);
+  const pickedCount = pickedList.length;
+  const uclPerTeam = pickedCount > 1 ? Math.min(UCL_MATCHES_PER_TEAM, pickedCount - 1) : 0;
+  const perTeam = pickedCount > 1
+    ? (fmt === "ucl" ? uclPerTeam : (pickedCount - 1)) * (twoLegged ? 2 : 1)
+    : 0;
+  const perRound = fmt === "ucl" ? Math.floor((pickedCount * uclPerTeam) / 2 / Math.max(1, uclPerTeam)) : Math.floor(pickedCount / 2);
 
   const controls = `<div class="card" style="background:var(--bg)">
     <h3>اختيار الفرق والماتشات والجولات</h3>
@@ -571,7 +682,7 @@ function renderFormatBuilder() {
       <button type="button" id="clearSelectedTeams">تفريغ الفرق</button>
       <button type="button" id="toggleTwoLegged" class="${twoLegged ? "on" : ""}">ذهاب وإياب: ${twoLegged ? "مفعل" : "معطل"}</button>
     </div>
-    <p class="help">الفرق المختارة: <b>${pickedCount}</b> • ماتشات كل فريق: <b>${perTeam}</b> • ماتشات الجولة: <b>${perRound}</b> (ماتش واحد لكل فريق في اليوم)</p>
+    <p class="help">الفرق المختارة: <b>${pickedCount}</b> • ماتشات كل فريق: <b>${perTeam}</b>${fmt === "ucl" ? ` (نظام الأبطال: ${UCL_MATCHES_PER_TEAM} لكل فريق)` : ""} • ماتشات الجولة: <b>${perRound}</b></p>
     <div class="row">
       <label style="flex:1">تنظيم الجولات
         <select id="autoRoundsSel">
@@ -597,10 +708,10 @@ function renderFormatBuilder() {
     </div>
     <div class="row">
       <label style="flex:1">الفريق الأول
-        <select id="mmT1"><option value="">-- اختار فريق --</option>${data.teams.map(t => `<option value="${t.id}" ${t.id === manualT1 ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
+        <select id="mmT1"><option value="">-- اختار فريق --</option>${ts.map(t => `<option value="${t.id}" ${t.id === manualT1 ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
       </label>
       <label style="flex:1">الفريق التاني
-        <select id="mmT2"><option value="">-- اختار فريق --</option>${data.teams.map(t => `<option value="${t.id}" ${t.id === manualT2 ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
+        <select id="mmT2"><option value="">-- اختار فريق --</option>${ts.map(t => `<option value="${t.id}" ${t.id === manualT2 ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
       </label>
     </div>
     <div class="row">
@@ -647,8 +758,8 @@ function renderFormatBuilder() {
       </div>
       <div class="row" style="flex-wrap:wrap">
         <button type="button" data-addslot="${fmt}">+ إضافة خانة فريق</button>
-        <button type="button" data-fillall="${fmt}">إضافة كل الفرق (${data.teams.length})</button>
-        <button id="genMatches">توليد ماتشات الدوري</button>
+        <button type="button" data-fillall="${fmt}">إضافة كل الفرق (${ts.length})</button>
+        <button id="genMatches">${fmt === "ucl" ? `توليد رحلة الماتشات (${UCL_MATCHES_PER_TEAM} لكل فريق)` : "توليد ماتشات الدوري"}</button>
       </div>
       ${manualBox}
     </div>`;
@@ -682,8 +793,8 @@ function renderFormatBuilder() {
 
 function pickRandomTeams() {
   const fmt = format();
-  const pool = shuffle(data.teams.map(t => t.id));
-  if (!pool.length) return alert("مفيش فرق مرفوعة الأول");
+  const pool = shuffle(leagueTeams().map(t => t.id));
+  if (!pool.length) return alert("مفيش فرق مرفوعة في الدورة دي الأول");
   if (fmt === "g4" || fmt === "g8") {
     const groups = fmt === "g4" ? [..."ABCD"] : [..."ABCDEFGH"];
     let c = 0;
@@ -711,12 +822,14 @@ function clearSelectedTeams() {
 
 async function generateMatchesForFormat() {
   const fmt = format();
+  const lid = curLeagueKey();
   const batch = writeBatch(db);
   let count = 0;
 
   const pushMatch = (group, team1Id, team2Id, rNum, mDate, mTime) => {
     const ref = doc(collection(db, "matches"));
     batch.set(ref, {
+      leagueId: lid,
       group, team1Id, team2Id,
       date: mDate, time: mTime, round: rNum,
       referee: "", score1: null, score2: null, pen1: "", pen2: "",
@@ -742,9 +855,21 @@ async function generateMatchesForFormat() {
       });
       if (autoRounds) rOffset += rounds.length;
     }
-  } else if (fmt === "league" || fmt === "ucl") {
-    const grpLabel = fmt === "league" ? "الدوري" : "مرحلة الدوري";
-    const ids = draft[fmt].filter(Boolean);
+  } else if (fmt === "ucl") {
+    const grpLabel = "مرحلة الدوري";
+    const ids = draft.ucl.filter(Boolean);
+    const rounds = uclSwissSchedule(ids, UCL_MATCHES_PER_TEAM, twoLegged);
+    rounds.forEach((ms, rIdx) => {
+      const rNum = autoRounds ? String(rIdx + 1) : "";
+      const mDate = autoRounds ? addDays(roundStartDate, rIdx) : roundStartDate;
+      ms.forEach((pair, mIdx) => {
+        const mTime = autoRounds && roundStartTime ? addMin(roundStartTime, mIdx * roundStepMin) : "";
+        pushMatch(grpLabel, pair.team1Id, pair.team2Id, rNum, mDate, mTime);
+      });
+    });
+  } else if (fmt === "league") {
+    const grpLabel = "الدوري";
+    const ids = draft.league.filter(Boolean);
     const rounds = roundRobin(ids, twoLegged);
     rounds.forEach((ms, rIdx) => {
       const rNum = autoRounds ? String(rIdx + 1) : "";
@@ -769,15 +894,17 @@ async function generateMatchesForFormat() {
 
   if (!count) return alert("اختار فريقين على الأقل الأول لتوليد الماتشات");
   await batch.commit();
-  alert(`تم توليد ${count} ماتش${twoLegged ? " (ذهاب وإياب)" : ""}!`);
+  alert(`تم توليد ${count} ماتش${twoLegged ? " (ذهاب وإياب)" : ""} في ${leagueTitle()}!`);
   location.hash = autoRounds ? "admin/matches" : "admin/rounds";
 }
 
 async function addManualMatch() {
   if (!manualT1 || !manualT2) return alert("اختار الفريق الأول والفريق التاني");
   if (manualT1 === manualT2) return alert("اختار فريقين مختلفين");
+  const lid = curLeagueKey();
   const grp = manualGroup || (format() === "league" ? "الدوري" : groupNames()[0]);
   await addDoc(collection(db, "matches"), {
+    leagueId: lid,
     group: grp, team1Id: manualT1, team2Id: manualT2,
     date: manualDate || day(new Date()), time: manualTime || "", round: manualRound ? String(manualRound) : "",
     referee: "", score1: null, score2: null, pen1: "", pen2: "",
@@ -785,6 +912,7 @@ async function addManualMatch() {
   });
   if (twoLegged) {
     await addDoc(collection(db, "matches"), {
+      leagueId: lid,
       group: grp, team1Id: manualT2, team2Id: manualT1,
       date: addDays(manualDate || day(new Date()), 1), time: manualTime || "", round: manualRound ? String(+manualRound + 1) : "",
       referee: "", score1: null, score2: null, pen1: "", pen2: "",
@@ -796,9 +924,10 @@ async function addManualMatch() {
 }
 
 async function autoDistributeRounds() {
-  const unassigned = data.matches.filter(m => !m.round || isNaN(+m.round));
+  const ms = leagueMatches();
+  const unassigned = ms.filter(m => !m.round || isNaN(+m.round));
   if (!unassigned.length) return alert("مفيش ماتشات محتاجة تتوزع على جولات");
-  const existing = [...new Set(data.matches.map(m => +m.round).filter(n => !isNaN(n) && n > 0))];
+  const existing = [...new Set(ms.map(m => +m.round).filter(n => !isNaN(n) && n > 0))];
   const startR = existing.length ? Math.max(...existing) + 1 : 1;
   let curR = startR;
   const rem = [...unassigned];
@@ -831,21 +960,22 @@ async function autoDistributeRounds() {
 }
 
 function renderRoundBuilder() {
-  const unassigned = data.matches.filter(m => !m.round || isNaN(+m.round));
+  const ms = leagueMatches();
+  const unassigned = ms.filter(m => !m.round || isNaN(+m.round));
   const chosenMatchIds = new Set(roundDraft.slots.map(s => s.matchId).filter(Boolean));
   const busyTeams = new Set();
 
-  data.matches.filter(m => String(m.round) === String(roundDraft.roundNum)).forEach(m => {
+  ms.filter(m => String(m.round) === String(roundDraft.roundNum)).forEach(m => {
     busyTeams.add(m.team1Id);
     busyTeams.add(m.team2Id);
   });
   roundDraft.slots.forEach(s => {
-    const m = data.matches.find(x => x.id === s.matchId);
+    const m = ms.find(x => x.id === s.matchId);
     if (m) { busyTeams.add(m.team1Id); busyTeams.add(m.team2Id); }
   });
 
   return `${backToAdmin()}
-    <h2>تنظيم الجولات</h2>
+    <h2>تنظيم الجولات — ${esc(leagueTitle())}</h2>
     <p class="help">اختار توزيع الجولات تلقائيًا أو حدد ماتشات الجولة يدويًا عشان كل فريق يلعب ماتش واحد بس في اليوم.</p>
 
     <div class="card">
@@ -947,12 +1077,12 @@ function renderMatchesByRounds(matchesArr) {
 }
 
 function renderLeagueTab() {
-  if (leagueTab === 0) return renderMatchesByRounds(data.matches);
+  if (leagueTab === 0) return renderMatchesByRounds(leagueMatches());
 
   if (leagueTab === 1) return renderFullStandings("");
 
   if (leagueTab === 2) {
-    const sortedNews = [...data.news].sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+    const sortedNews = [...leagueNews()].sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
     return sortedNews.map(n => `<article class="card">
       ${n.image ? `<img class="news-img" src="${esc(n.image)}" alt="">` : ""}
       <h3>${esc(n.title)}</h3>
@@ -963,7 +1093,7 @@ function renderLeagueTab() {
   }
 
   if (leagueTab === 3) {
-    const rows = data.players.map(p => ({ p, ...stats(p.id) })).filter(r => r.goals > 0)
+    const rows = leaguePlayers().map(p => ({ p, ...stats(p.id) })).filter(r => r.goals > 0)
       .sort((a, b) => b.goals - a.goals || b.assists - a.assists);
     return `<div class="card shaded-list">
       ${rows.length ? rows.map((r, i) => `<div class="row shaded-row">
@@ -981,7 +1111,7 @@ function renderLeagueTab() {
   }
 
   if (leagueTab === 4) {
-    const rows = data.players.map(p => ({ p, ...stats(p.id) })).filter(r => r.contrib > 0)
+    const rows = leaguePlayers().map(p => ({ p, ...stats(p.id) })).filter(r => r.contrib > 0)
       .sort((a, b) => b.contrib - a.contrib || b.goals - a.goals);
     return `<div class="card shaded-list">
       ${rows.length ? rows.map((r, i) => `<div class="row shaded-row">
@@ -1002,22 +1132,23 @@ function renderLeagueTab() {
 const backToAdmin = () => `<div class="row" style="margin-bottom:10px"><a class="btn" href="#admin">رجوع للإعدادات</a></div>`;
 
 function renderTeamsManager(field) {
+  const ts = leagueTeams();
   const q = teamSearch.trim().toLowerCase();
-  const filteredTeams = data.teams.filter(t => {
+  const filteredTeams = ts.filter(t => {
     if (!q) return true;
     return String(t.name || "").toLowerCase().includes(q)
       || String(t.coach || "").toLowerCase().includes(q)
       || String(t.town || "").toLowerCase().includes(q);
   });
 
-  const selectedT = data.teams.find(t => t.id === editTeamId) || filteredTeams[0] || data.teams[0] || null;
+  const selectedT = ts.find(t => t.id === editTeamId) || filteredTeams[0] || ts[0] || null;
   if (selectedT && editTeamId !== selectedT.id) {
     editTeamId = selectedT.id;
   }
 
   const modeBar = `<div class="tabs">
-    <button type="button" data-tmode="add" class="${teamMode === "add" ? "on" : ""}">إضافة فريق (${data.teams.length}/32)</button>
-    <button type="button" data-tmode="edit" class="${teamMode === "edit" ? "on" : ""}">تعديل فريق (${data.teams.length})</button>
+    <button type="button" data-tmode="add" class="${teamMode === "add" ? "on" : ""}">إضافة فريق (${ts.length}/32)</button>
+    <button type="button" data-tmode="edit" class="${teamMode === "edit" ? "on" : ""}">تعديل فريق (${ts.length})</button>
   </div>`;
 
   const searchBox = `<div class="card">
@@ -1028,9 +1159,9 @@ function renderTeamsManager(field) {
 
   if (teamMode === "add") {
     return `${backToAdmin()}
-      <h2>إدارة الفرق</h2>
+      <h2>إدارة الفرق — ${esc(leagueTitle())}</h2>
       ${modeBar}
-      <form id="team" class="card"><h3>إضافة فريق جديد (${data.teams.length}/32)</h3>
+      <form id="team" class="card"><h3>إضافة فريق جديد (${ts.length}/32)</h3>
         ${field("اسم الفريق", `<input name="name" required>`)}
         ${field("لوجو الفريق (اختياري)", `<input name="file" type="file" accept="image/*">`)}
         ${field("اسم المدرب", `<input name="coach">`)}
@@ -1041,7 +1172,7 @@ function renderTeamsManager(field) {
   }
 
   return `${backToAdmin()}
-    <h2>تعديل بيانات ولوجو فريق</h2>
+    <h2>تعديل بيانات ولوجو فريق — ${esc(leagueTitle())}</h2>
     ${modeBar}
     ${searchBox}
 
@@ -1080,8 +1211,9 @@ function renderTeamsManager(field) {
 }
 
 function renderPlayersManager(opts, field) {
+  const ps = leaguePlayers();
   const q = playerSearch.trim().toLowerCase();
-  const filteredPlayers = data.players.filter(p => {
+  const filteredPlayers = ps.filter(p => {
     if (!q) return true;
     const tName = team(p.teamId).name.toLowerCase();
     return String(p.name || "").toLowerCase().includes(q)
@@ -1089,14 +1221,14 @@ function renderPlayersManager(opts, field) {
       || String(p.position || "").toLowerCase().includes(q);
   });
 
-  const selectedP = player(editPlayerId) || filteredPlayers[0] || data.players[0] || null;
+  const selectedP = ps.find(p => p.id === editPlayerId) || filteredPlayers[0] || ps[0] || null;
   if (selectedP && editPlayerId !== selectedP.id) {
     editPlayerId = selectedP.id;
   }
 
   const modeBar = `<div class="tabs">
     <button type="button" data-pmode="add" class="${playerMode === "add" ? "on" : ""}">إضافة لاعب جديد</button>
-    <button type="button" data-pmode="edit" class="${playerMode === "edit" ? "on" : ""}">تعديل لاعب (${data.players.length})</button>
+    <button type="button" data-pmode="edit" class="${playerMode === "edit" ? "on" : ""}">تعديل لاعب (${ps.length})</button>
   </div>`;
 
   const searchBox = `<div class="card">
@@ -1107,7 +1239,7 @@ function renderPlayersManager(opts, field) {
 
   if (playerMode === "add") {
     return `${backToAdmin()}
-      <h2>إدارة اللعيبة</h2>
+      <h2>إدارة اللعيبة — ${esc(leagueTitle())}</h2>
       ${modeBar}
       <form id="player" class="card"><h3>إضافة لاعب جديد</h3>
         ${field("اسم اللاعب", `<input name="name" required>`)}
@@ -1126,7 +1258,7 @@ function renderPlayersManager(opts, field) {
 
   const st = selectedP ? stats(selectedP.id) : null;
   return `${backToAdmin()}
-    <h2>تعديل بيانات وصور وإحصائيات لاعب</h2>
+    <h2>تعديل بيانات وصور وإحصائيات لاعب — ${esc(leagueTitle())}</h2>
     ${modeBar}
     ${searchBox}
 
@@ -1181,6 +1313,39 @@ function renderPlayersManager(opts, field) {
     </form>` : `<p class="card center">اختار لاعب من البحث عشان تعدل بياناته وصوره</p>`}`;
 }
 
+async function deleteTournament(leagueId) {
+  if (!leagueId) return;
+  const docObj = data.settings.find(x => x.id === leagueId);
+  const tName = docObj?.title || "الدورة";
+  if (!confirm(`هل أنت متأكد من حذف "${tName}" وكل فرقها وماتشاتها ولاعيبتها وأخبارها نهائياً؟`)) {
+    return;
+  }
+
+  const isLegacyMain = leagueId === "main";
+  const batch = writeBatch(db);
+  if (docObj) {
+    batch.delete(doc(db, "settings", leagueId));
+  }
+  data.teams.filter(t => t.leagueId === leagueId || (isLegacyMain && !t.leagueId)).forEach(t => batch.delete(doc(db, "teams", t.id)));
+  data.players.filter(p => p.leagueId === leagueId || (isLegacyMain && !p.leagueId)).forEach(p => batch.delete(doc(db, "players", p.id)));
+  data.matches.filter(m => m.leagueId === leagueId || (isLegacyMain && !m.leagueId)).forEach(m => batch.delete(doc(db, "matches", m.id)));
+  data.news.filter(n => n.leagueId === leagueId || (isLegacyMain && !n.leagueId)).forEach(n => batch.delete(doc(db, "news", n.id)));
+
+  await batch.commit();
+
+  const remaining = data.settings.filter(x => x.id !== leagueId);
+  if (remaining.length) {
+    activeLeagueId = remaining[0].id;
+  } else {
+    const freshRef = doc(collection(db, "settings"));
+    await setDoc(freshRef, { title: "دورة جديدة", format: "g4", createdAt: serverTimestamp() });
+    activeLeagueId = freshRef.id;
+  }
+
+  alert(`تم حذف "${tName}" بنجاح!`);
+  render();
+}
+
 const pages = {
   "": () => `<div class="cal-bar">
       <div class="cal-picker">
@@ -1195,16 +1360,33 @@ const pages = {
     </div>
     <div class="days">${[[-1, "أمس"], [0, "النهارده"], [1, "بكرة"]].map(([n, t]) =>
       `<button data-day="${n}" class="${offset === n ? "on" : ""}">${t}</button>`).join("")}</div>
-    ${list(data.matches.filter(m => dateOf(m) === currentDate()))}`,
+    ${list(leagueMatches().filter(m => dateOf(m) === currentDate()))}`,
 
-  leagues: () => `<h2>الدوريات والبطولات</h2>
-    <a class="card row" href="#league">
-      <div>
-        <b style="font-size:1.1rem">${esc(leagueTitle())}</b>
-        <div class="help">${esc(FORMATS[format()])} • ${data.teams.length} فريق</div>
-      </div>
-      <span>عرض</span>
-    </a>`,
+  leagues: () => {
+    const tours = getAllTournaments();
+    return `<h2>الدوريات والبطولات</h2>
+      ${tours.length ? tours.map(t => {
+        const tId = t.id;
+        const tTitle = t.title || "دورة جديدة";
+        const tFmt = t.format || "g4";
+        const isSel = tId === curLeagueKey();
+        const tCount = data.teams.filter(x => (x.leagueId || "main") === tId).length;
+        const mCount = data.matches.filter(x => (x.leagueId || "main") === tId).length;
+        return `<a class="card row ${isSel ? "active-club-card" : ""}" href="#league" data-selectleague="${esc(tId)}">
+          <div>
+            <b style="font-size:1.1rem">${esc(tTitle)}</b>
+            <div class="help">${esc(FORMATS[tFmt] || FORMATS.g4)} • ${tCount} فريق • ${mCount} ماتش</div>
+          </div>
+          <span>${isSel ? "المحددة" : "دخول"}</span>
+        </a>`;
+      }).join("") : `<a class="card row" href="#league">
+        <div>
+          <b style="font-size:1.1rem">${esc(leagueTitle())}</b>
+          <div class="help">${esc(FORMATS[format()])} • ${leagueTeams().length} فريق</div>
+        </div>
+        <span>عرض</span>
+      </a>`}`;
+  },
 
   league: () => `<h2>${esc(leagueTitle())}</h2>
     <div class="tabs">
@@ -1229,7 +1411,7 @@ const pages = {
   },
 
   t: id => {
-    const t = team(id), ms = data.matches.filter(m => [m.team1Id, m.team2Id].includes(id));
+    const t = team(id), ms = leagueMatches().filter(m => [m.team1Id, m.team2Id].includes(id));
     const r = calc(ms).find(x => x.id === id) || { p: 0, w: 0, d: 0, l: 0, gf: 0, ga: 0 };
     const ranks = groupNames().map(g => [g, table(g).findIndex(x => x.id === id)]).filter(x => x[1] >= 0)
       .map(([g, i]) => `المركز ${i + 1} في ${label(g)}`).join("، ") || "لسه ملوش ترتيب";
@@ -1271,7 +1453,7 @@ const pages = {
       </div>
     </div>
 
-    <h3>ماتشات شارك بأحداث فيها</h3>${list(data.matches.filter(m => (m.events || []).some(e => e.playerId === id || e.assistId === id)))}
+    <h3>ماتشات شارك بأحداث فيها</h3>${list(leagueMatches().filter(m => (m.events || []).some(e => e.playerId === id || e.assistId === id)))}
     ${admin ? infoForm("players", p, id, [["name", "اسم اللاعب"], ["position", "المركز"], ["age", "العمر"], ["weight", "الوزن"], ["height", "الطول"], ["foot", "القدم"], ["motm", "رجل المباراة"]]) + `<button data-del="players/${id}">حذف اللاعب</button>` : ""}`;
   },
 
@@ -1280,17 +1462,57 @@ const pages = {
       <input name="email" type="email" placeholder="الإيميل" required>
       <input name="pass" type="password" placeholder="الباسورد" required><button>دخول</button></form>`;
 
-    const opts = sel => `<option value="">اختار الفريق</option>` + data.teams.map(t => `<option value="${t.id}" ${t.id === sel ? "selected" : ""}>${esc(t.name)}</option>`).join("");
+    const ts = leagueTeams();
+    const ps = leaguePlayers();
+    const ms = leagueMatches();
+    const ns = leagueNews();
+
+    const opts = sel => `<option value="">اختار الفريق</option>` + ts.map(t => `<option value="${t.id}" ${t.id === sel ? "selected" : ""}>${esc(t.name)}</option>`).join("");
     const field = (title, input) => `<label>${title}${input}</label>`;
 
     if (sub === "system") {
+      const tours = getAllTournaments();
+      const curDoc = currentLeagueDoc();
+      const curId = curDoc?.id || "main";
       return `${backToAdmin()}
         <h2>تنظيم الدوريات وتوليد الماتشات</h2>
-        <label class="card">اختار نظام البطولة
-          <select id="format">
-            ${Object.entries(FORMATS).map(([k, v]) => `<option value="${k}" ${k === format() ? "selected" : ""}>${v}</option>`).join("")}
-          </select>
-        </label>
+
+        <form id="createTournamentForm" class="card">
+          <h3>إنشاء دورة جديدة منفصلة باسم من اختيارك</h3>
+          <label>اسم الدورة الجديدة
+            <input id="newTournamentNameInput" name="newTitle" type="text" value="${esc(newTournamentName)}" placeholder="اكتب اسم الدورة اللي يعجبك..." required>
+          </label>
+          <label>نظام الدورة الجديدة
+            <select name="newFormat">
+              ${Object.entries(FORMATS).map(([k, v]) => `<option value="${k}" ${k === format() ? "selected" : ""}>${v}</option>`).join("")}
+            </select>
+          </label>
+          <button>إنشاء الدورة وتفعيلها</button>
+        </form>
+
+        <div class="card">
+          <h3>اختيار أو تعديل أو حذف دورة</h3>
+          ${tours.length ? `<label style="margin-bottom:8px">اختار الدورة (${tours.length})
+            <select id="activeLeagueSelect">
+              ${tours.map(t => `<option value="${esc(t.id)}" ${t.id === curId ? "selected" : ""}>${esc(t.title || "دورة بدون اسم")}</option>`).join("")}
+            </select>
+          </label>` : ""}
+          <form id="renameTournamentForm" style="margin-top:6px">
+            <label>اسم الدورة
+              <input id="editTournamentTitleInput" name="title" type="text" value="${esc(leagueTitle())}" required>
+            </label>
+            <label style="margin-top:8px">نظام البطولة
+              <select id="format">
+                ${Object.entries(FORMATS).map(([k, v]) => `<option value="${k}" ${k === format() ? "selected" : ""}>${v}</option>`).join("")}
+              </select>
+            </label>
+            <div class="row" style="margin-top:8px;flex-wrap:wrap">
+              <button>حفظ التعديلات</button>
+              <button type="button" data-delleague="${esc(curId)}" style="border-color:#ef4444;color:#ef4444">حذف الدورة</button>
+            </div>
+          </form>
+        </div>
+
         ${renderFormatBuilder()}`;
     }
 
@@ -1307,12 +1529,12 @@ const pages = {
     }
 
     if (sub === "matches") {
-      const m = data.matches.find(x => x.id === editId) || {};
+      const m = ms.find(x => x.id === editId) || {};
       return `${backToAdmin()}
-        <h2>إدارة الماتشات والجولات</h2>
+        <h2>إدارة الماتشات والجولات — ${esc(leagueTitle())}</h2>
         <div class="row">
           <a class="btn" href="#admin/rounds" style="background:var(--main);color:var(--bg);font-weight:700">تنظيم الجولات</a>
-          <button id="wipeMatches" style="border-color:#ef4444;color:#ef4444">مسح كل الماتشات (${data.matches.length})</button>
+          <button id="wipeMatches" style="border-color:#ef4444;color:#ef4444">مسح ماتشات الدورة (${ms.length})</button>
         </div>
         <form id="match" class="card"><h3>${editId ? "عدّل الماتش (الجولة/الوقت/التاريخ/النتيجة)" : "ضيف ماتش يدوي"}</h3>
           ${field("المجموعة أو الدور", `<select name="group">${[...groupNames(), ...(format() === "league" ? [] : KO)].map(g => `<option ${g === m.group ? "selected" : ""}>${g}</option>`).join("")}</select>`)}
@@ -1322,12 +1544,12 @@ const pages = {
           ${field("الحكم", `<input name="referee" value="${esc(m.referee || "")}">`)}
           <p class="help">سيب النتيجة فاضية، وهي هتزيد لوحدها لما تسجل الأجوان.</p>
           ${field("أجوان الفريق الأول", `<input name="score1" type="number" min="0" value="${esc(m.score1 ?? "")}">`)}${field("أجوان الفريق التاني", `<input name="score2" type="number" min="0" value="${esc(m.score2 ?? "")}">`)}<p class="help">ركلات الترجيح: للإقصائيات بس لو خلص تعادل.</p>${field("ركلات الأول", `<input name="pen1" type="number" min="0" value="${esc(m.pen1 ?? "")}">`)}${field("ركلات التاني", `<input name="pen2" type="number" min="0" value="${esc(m.pen2 ?? "")}">`)}<button>حفظ الماتش</button></form>
-        <div class="card"><h3>قائمة الماتشات بالجولات</h3>${renderMatchesByRounds(data.matches)}</div>`;
+        <div class="card"><h3>قائمة الماتشات بالجولات</h3>${renderMatchesByRounds(ms)}</div>`;
     }
 
     if (sub === "news") {
       return `${backToAdmin()}
-        <h2>إدارة الأخبار</h2>
+        <h2>إدارة الأخبار — ${esc(leagueTitle())}</h2>
         <form id="newsForm" class="card"><h3>انشر خبر جديد</h3>
           ${field("عنوان الخبر", `<input name="title" required>`)}
           ${field("التفاصيل", `<textarea name="body" rows="3" required style="font:inherit;padding:8px;border-radius:10px;border:1px solid #8885;background:var(--card);color:var(--text)"></textarea>`)}
@@ -1335,30 +1557,51 @@ const pages = {
           <button>نشر الخبر</button></form>`;
     }
 
+    const tours = getAllTournaments();
+    const curId = curLeagueKey();
     return `<div class="row">
       <button id="logout">خروج</button>
-      <button id="wipeMatches">مسح كل الماتشات</button>
-      <button id="wipe">مسح كل البيانات</button>
+      <button id="wipeMatches">مسح ماتشات الدورة</button>
+      <button id="wipe">مسح بيانات الدورة</button>
     </div>
 
     <div class="card">
-      <h3>استيراد فرق ولاعيبة من ملف</h3>
-      <p class="help">ارفع ملف JSON يحتوي على الفرق واللعيبة عشان يتضافوا تلقائياً لقاعدة البيانات.</p>
+      <h3>اختيار وتعديل وحذف الدورات</h3>
+      ${tours.length ? `<label style="margin-top:6px">اختار الدورة
+        <select id="activeLeagueSelect">
+          ${tours.map(t => `<option value="${esc(t.id)}" ${t.id === curId ? "selected" : ""}>${esc(t.title || "دورة بدون اسم")}</option>`).join("")}
+        </select>
+      </label>` : ""}
+      <form id="quickRenameTournamentForm" style="margin-top:8px">
+        <label>تعديل اسم الدورة المحددة
+          <input name="title" type="text" value="${esc(leagueTitle())}" placeholder="اكتب اسم الدورة الجديد..." required>
+        </label>
+        <div class="row" style="flex-wrap:wrap;margin-top:6px">
+          <button>حفظ الاسم الجديد</button>
+          <a class="btn" href="#admin/system">إنشاء دورة أو تعديل النظام</a>
+          <button type="button" data-delleague="${esc(curId)}" style="border-color:#ef4444;color:#ef4444">حذف الدورة</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <h3>استيراد فرق ولاعيبة من ملف إلى: ${esc(leagueTitle())}</h3>
+      <p class="help">ارفع ملف JSON يحتوي على الفرق واللعيبة عشان يتضافوا تلقائياً للدورة الحالية.</p>
       <label style="margin-top:8px">اختار ملف البيانات (JSON)
         <input id="importJsonFile" type="file" accept=".json,application/json">
       </label>
     </div>
 
     <div class="card">
-      <h3>إعدادات البطولة المنفصلة</h3>
+      <h3>إعدادات الدورة (${esc(leagueTitle())})</h3>
       <p class="help">اختار القسم اللي عايز تظبطه في صفحة مستقلة:</p>
       <div style="display:grid;gap:8px;margin-top:10px">
         <a class="btn mini-card" style="margin:0" href="#admin/system">تنظيم الدوريات وتوليد الماتشات (${esc(FORMATS[format()])})</a>
         <a class="btn mini-card" style="margin:0" href="#admin/rounds">تنظيم الجولات</a>
-        <a class="btn mini-card" style="margin:0" href="#admin/teams">الفرق (${data.teams.length})</a>
-        <a class="btn mini-card" style="margin:0" href="#admin/players">اللعيبة (${data.players.length})</a>
-        <a class="btn mini-card" style="margin:0" href="#admin/matches">كل الماتشات (${data.matches.length})</a>
-        <a class="btn mini-card" style="margin:0" href="#admin/news">الأخبار (${data.news.length})</a>
+        <a class="btn mini-card" style="margin:0" href="#admin/teams">الفرق (${ts.length})</a>
+        <a class="btn mini-card" style="margin:0" href="#admin/players">اللعيبة (${ps.length})</a>
+        <a class="btn mini-card" style="margin:0" href="#admin/matches">كل الماتشات (${ms.length})</a>
+        <a class="btn mini-card" style="margin:0" href="#admin/news">الأخبار (${ns.length})</a>
       </div>
     </div>`;
   }
@@ -1368,7 +1611,7 @@ const infoForm = (col, item, id, fields) => `<form id="info" data-path="${col}/$
   ${fields.map(([k, title]) => `<label>${title}<input name="${k}" value="${esc(item[k] ?? "")}"></label>`).join("")}<button>حفظ</button></form>`;
 
 function goalForm(m) {
-  const squad = data.players.filter(p => [m.team1Id, m.team2Id].includes(p.teamId));
+  const squad = leaguePlayers().filter(p => [m.team1Id, m.team2Id].includes(p.teamId));
   const bodyContent = !squad.length
     ? `<p class="help">عشان تسجل حدث أو جول، ضيف لعيبة الفريقين الأول من صفحة الأدمن.</p>`
     : (() => {
@@ -1431,6 +1674,7 @@ document.addEventListener("submit", async e => {
   const f = e.target, v = Object.fromEntries(new FormData(f)), btn = f.querySelector("button");
   btn.disabled = true;
   try {
+    const lid = curLeagueKey();
     if (f.id === "fanPredForm") {
       saveFanPred(f.dataset.mid, v.winner, v.pred1, v.pred2);
       alert("تم تسجيل توقعك بنجاح!");
@@ -1441,14 +1685,14 @@ document.addEventListener("submit", async e => {
     else if (f.id === "team") {
       const image = v.file?.size ? await compress(v.file) : "";
       delete v.file;
-      await addDoc(collection(db, "teams"), { ...v, logo: image, createdAt: serverTimestamp() });
+      await addDoc(collection(db, "teams"), { ...v, leagueId: lid, logo: image, createdAt: serverTimestamp() });
     }
     else if (f.id === "player") {
       const thumbPhoto = v.thumbFile?.size ? await compress(v.thumbFile, 120) : "";
       const photo = v.largeFile?.size ? await compress(v.largeFile, 500) : thumbPhoto;
       delete v.thumbFile;
       delete v.largeFile;
-      await addDoc(collection(db, "players"), { ...v, thumbPhoto, photo, createdAt: serverTimestamp() });
+      await addDoc(collection(db, "players"), { ...v, leagueId: lid, thumbPhoto, photo, createdAt: serverTimestamp() });
     }
     else if (f.id === "editTeamForm") {
       const tid = f.dataset.tid;
@@ -1501,14 +1745,14 @@ document.addEventListener("submit", async e => {
     else if (f.id === "newsForm") {
       const image = v.file?.size ? await compress(v.file, 600) : "";
       delete v.file;
-      await addDoc(collection(db, "news"), { ...v, image, date: day(new Date()), createdAt: serverTimestamp() });
+      await addDoc(collection(db, "news"), { ...v, leagueId: lid, image, date: day(new Date()), createdAt: serverTimestamp() });
     }
     else if (f.id === "match") {
       if (v.team1Id === v.team2Id) { alert("اختار فريقين مختلفين"); return; }
       v.score1 = v.score1 === "" ? null : +v.score1;
       v.score2 = v.score2 === "" ? null : +v.score2;
       if (editId) await updateDoc(doc(db, "matches", editId), v);
-      else await addDoc(collection(db, "matches"), { ...v, isLive: false, liveBaseSec: 0, liveStartedAt: 0, events: [], createdAt: serverTimestamp() });
+      else await addDoc(collection(db, "matches"), { ...v, leagueId: lid, isLive: false, liveBaseSec: 0, liveStartedAt: 0, events: [], createdAt: serverTimestamp() });
       editId = null;
     }
     else if (f.id === "info") await updateDoc(doc(db, ...f.dataset.path.split("/")), v);
@@ -1533,6 +1777,34 @@ document.addEventListener("submit", async e => {
         ...nextScore
       });
     }
+    if (f.id === "createTournamentForm") {
+      const cleanName = String(v.newTitle || "").trim();
+      if (!cleanName) { alert("اكتب اسم الدورة الأول"); return; }
+      const chosenFmt = v.newFormat || format();
+      const docRef = doc(collection(db, "settings"));
+      await setDoc(docRef, {
+        title: cleanName,
+        format: chosenFmt,
+        createdAt: serverTimestamp()
+      });
+      activeLeagueId = docRef.id;
+      newTournamentName = "";
+      alert(`تم إنشاء "${cleanName}" وتفعيلها بنجاح!`);
+      f.reset();
+      document.activeElement?.blur();
+      render();
+      return;
+    }
+    if (f.id === "renameTournamentForm" || f.id === "quickRenameTournamentForm") {
+      const cleanName = String(v.title || "").trim();
+      if (!cleanName) { alert("اكتب اسم الدورة الأول"); return; }
+      const targetId = curLeagueKey();
+      await setDoc(doc(db, "settings", targetId), { title: cleanName }, { merge: true });
+      alert("تم تحديث اسم الدورة بنجاح!");
+      document.activeElement?.blur();
+      render();
+      return;
+    }
     if (f.id !== "editPlayerForm" && f.id !== "editTeamForm") f.reset();
     document.activeElement?.blur();
     render();
@@ -1541,6 +1813,10 @@ document.addEventListener("submit", async e => {
 });
 
 document.addEventListener("input", e => {
+  if (e.target.id === "newTournamentNameInput") {
+    newTournamentName = e.target.value;
+    return;
+  }
   if (e.target.id === "teamSearchInput") {
     teamSearch = e.target.value;
     render();
@@ -1557,6 +1833,10 @@ document.addEventListener("input", e => {
 
 document.addEventListener("click", async e => {
   if (e.target.closest('a[href="#"]')) offset = 0;
+  const leagueLink = e.target.closest("[data-selectleague]");
+  if (leagueLink) {
+    activeLeagueId = leagueLink.dataset.selectleague || curLeagueKey();
+  }
 
   const b = e.target.closest("button");
   if (!b) return;
@@ -1568,10 +1848,15 @@ document.addEventListener("click", async e => {
 
   const d = b.dataset;
   try {
+    if (d.delleague) {
+      b.disabled = true;
+      try { await deleteTournament(d.delleague); } finally { b.disabled = false; }
+      return;
+    }
     if (b.id === "toggleTwoLegged") { twoLegged = !twoLegged; render(); return; }
     if (b.id === "pickRandomTeams") { pickRandomTeams(); return; }
     if (b.id === "clearSelectedTeams") { clearSelectedTeams(); return; }
-    if (d.fillall) { draft[d.fillall] = data.teams.map(t => t.id); render(); return; }
+    if (d.fillall) { draft[d.fillall] = leagueTeams().map(t => t.id); render(); return; }
     if (b.id === "addManualMatch") {
       b.disabled = true;
       try { await addManualMatch(); } finally { b.disabled = false; }
@@ -1630,27 +1915,29 @@ document.addEventListener("click", async e => {
       await signOut(auth);
       location.hash = "";
     }
-    if (b.id === "wipeMatches" && confirm("هتمسح كل الماتشات نهائياً (الفرق واللعيبة هيفضلوا). متأكد؟")) {
+    if (b.id === "wipeMatches" && confirm(`هتمسح كل ماتشات (${leagueTitle()}) نهائياً. متأكد؟`)) {
       b.disabled = true;
       try {
         const batch = writeBatch(db);
-        for (const m of data.matches) batch.delete(doc(db, "matches", m.id));
+        for (const m of leagueMatches()) batch.delete(doc(db, "matches", m.id));
         await batch.commit();
         editId = null;
         render();
-        alert("تم مسح كل الماتشات");
+        alert("تم مسح ماتشات الدورة");
       } finally { b.disabled = false; }
     }
-    if (b.id === "wipe" && confirm("هتمسح كل الفرق والماتشات واللعيبة والأخبار نهائياً. متأكد؟")) {
+    if (b.id === "wipe" && confirm(`هتمسح كل فرق وماتشات ولاعيبة وأخبار (${leagueTitle()}) نهائياً. متأكد؟`)) {
       b.disabled = true;
       try {
         const batch = writeBatch(db);
-        for (const col of ["matches", "players", "teams", "news"])
-          for (const item of data[col]) batch.delete(doc(db, col, item.id));
+        for (const m of leagueMatches()) batch.delete(doc(db, "matches", m.id));
+        for (const p of leaguePlayers()) batch.delete(doc(db, "players", p.id));
+        for (const t of leagueTeams()) batch.delete(doc(db, "teams", t.id));
+        for (const n of leagueNews()) batch.delete(doc(db, "news", n.id));
         await batch.commit();
         editId = null;
         render();
-        alert("اتمسح كل حاجة");
+        alert("تم مسح بيانات الدورة");
       } finally { b.disabled = false; }
     }
     if (d.edit) { editId = d.edit; location.hash = "admin/matches"; }
@@ -1697,8 +1984,18 @@ document.addEventListener("change", async e => {
   if (el.id === "mmDate") { manualDate = el.value; return; }
   if (el.id === "mmTime") { manualTime = el.value; return; }
   if (el.id === "topCal") { setDateByString(el.value); return; }
+  if (el.id === "activeLeagueSelect") {
+    activeLeagueId = el.value || curLeagueKey();
+    render();
+    return;
+  }
   if (el.id === "format") {
-    try { await setDoc(doc(db, "settings", "main"), { format: el.value }, { merge: true }); el.blur(); render(); }
+    try {
+      const targetId = curLeagueKey();
+      await setDoc(doc(db, "settings", targetId), { format: el.value }, { merge: true });
+      el.blur();
+      render();
+    }
     catch (err) { alert("حصلت مشكلة: " + err.message); }
     return;
   }
